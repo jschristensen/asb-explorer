@@ -83,7 +83,7 @@ public class MessageRequeueService : IMessageRequeueService, IAsyncDisposable
 
         // Phase 2: Batch complete originals from DLQ (single receiver, find all matches)
         var sequenceNumbers = messages.Select(m => m.SequenceNumber).ToHashSet();
-        await BatchCompleteFromDlqAsync(connectionName, entityPath, topicName, sequenceNumbers, treatNotFoundAsSuccess: false, onProgress);
+        await BatchCompleteFromDlqAsync(connectionName, entityPath, topicName, sequenceNumbers, onProgress);
 
         // Complete failures are partial success - messages were sent, just not removed from DLQ
         onProgress?.Invoke(messages.Count, messages.Count);
@@ -103,12 +103,9 @@ public class MessageRequeueService : IMessageRequeueService, IAsyncDisposable
 
         var sequenceNumbers = messages.Select(m => m.SequenceNumber).ToHashSet();
 
-        // For delete: treat "not found" as success (message is already gone = goal achieved)
-        var result = await BatchCompleteFromDlqAsync(
+        return await BatchCompleteFromDlqAsync(
             connectionName, entityPath, topicName, sequenceNumbers,
-            treatNotFoundAsSuccess: true, onProgress, cancellationToken);
-
-        return result;
+            onProgress, cancellationToken);
     }
 
     private async Task<BulkRequeueResult> BatchCompleteFromDlqAsync(
@@ -116,7 +113,6 @@ public class MessageRequeueService : IMessageRequeueService, IAsyncDisposable
         string entityPath,
         string? topicName,
         HashSet<long> sequenceNumbers,
-        bool treatNotFoundAsSuccess,
         Action<int, int>? onProgress = null,
         CancellationToken cancellationToken = default)
     {
@@ -139,69 +135,73 @@ public class MessageRequeueService : IMessageRequeueService, IAsyncDisposable
         const int batchSize = 100;
         const int maxTotal = 1000;
 
-        while (toComplete.Count + toAbandon.Count < maxTotal && foundSequenceNumbers.Count < sequenceNumbers.Count)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-
-            var batch = await receiver.ReceiveMessagesAsync(batchSize, TimeSpan.FromSeconds(2), cancellationToken);
-            if (batch.Count == 0)
-                break;
-
-            foreach (var msg in batch)
-            {
-                if (sequenceNumbers.Contains(msg.SequenceNumber))
-                {
-                    toComplete.Add(msg);
-                    foundSequenceNumbers.Add(msg.SequenceNumber);
-                }
-                else
-                {
-                    toAbandon.Add(msg);
-                }
-            }
-        }
-
-        // Complete matching messages concurrently
         var completed = 0;
         var successCount = 0;
         var failures = new ConcurrentBag<(long SequenceNumber, string Error)>();
 
-        await Parallel.ForEachAsync(
-            toComplete,
-            new ParallelOptions { MaxDegreeOfParallelism = MaxConcurrency, CancellationToken = cancellationToken },
-            async (msg, ct) =>
-            {
-                try
-                {
-                    await receiver.CompleteMessageAsync(msg, ct);
-                    Interlocked.Increment(ref successCount);
-                }
-                catch (Exception ex)
-                {
-                    failures.Add((msg.SequenceNumber, ex.Message));
-                }
-
-                var current = Interlocked.Increment(ref completed);
-                onProgress?.Invoke(current, sequenceNumbers.Count);
-            });
-
-        // Abandon non-matching messages concurrently (don't wait for all, fire and forget with brief delay)
-        _ = Task.Run(async () =>
+        try
         {
+            while (toComplete.Count + toAbandon.Count < maxTotal && foundSequenceNumbers.Count < sequenceNumbers.Count)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                var batch = await receiver.ReceiveMessagesAsync(Math.Min(batchSize, maxTotal - toComplete.Count - toAbandon.Count), TimeSpan.FromSeconds(2), cancellationToken);
+                if (batch.Count == 0)
+                    break;
+
+                foreach (var msg in batch)
+                {
+                    if (sequenceNumbers.Contains(msg.SequenceNumber))
+                    {
+                        toComplete.Add(msg);
+                        foundSequenceNumbers.Add(msg.SequenceNumber);
+                    }
+                    else
+                    {
+                        toAbandon.Add(msg);
+                    }
+                }
+            }
+
+            // Complete matching messages concurrently
+            await Parallel.ForEachAsync(
+                toComplete,
+                new ParallelOptions { MaxDegreeOfParallelism = MaxConcurrency, CancellationToken = cancellationToken },
+                async (msg, ct) =>
+                {
+                    try
+                    {
+                        await receiver.CompleteMessageAsync(msg, ct);
+                        Interlocked.Increment(ref successCount);
+                    }
+                    catch (Exception ex)
+                    {
+                        failures.Add((msg.SequenceNumber, ex.Message));
+                    }
+
+                    var current = Interlocked.Increment(ref completed);
+                    onProgress?.Invoke(current, sequenceNumbers.Count);
+                });
+        }
+        finally
+        {
+            // Keep the receiver alive until all release attempts finish, even on cancellation.
             await Parallel.ForEachAsync(
                 toAbandon,
-                new ParallelOptions { MaxDegreeOfParallelism = MaxConcurrency },
+                new ParallelOptions { MaxDegreeOfParallelism = MaxConcurrency, CancellationToken = CancellationToken.None },
                 async (msg, _) =>
                 {
                     try { await receiver.AbandonMessageAsync(msg); }
-                    catch { /* Lock will expire eventually */ }
+                    catch { /* Best effort: a remaining lock will expire. */ }
                 });
-        }, CancellationToken.None);
+        }
 
-        // Report not-found messages as failures
+        var missReason = toComplete.Count + toAbandon.Count >= maxTotal
+            ? $"DLQ scan limit reached ({maxTotal} messages); selected message was not received."
+            : "Message not currently receivable from DLQ; refresh and retry.";
         foreach (var seq in sequenceNumbers.Except(foundSequenceNumbers))
         {
-            failures.Add((seq, "Message not found in DLQ"));
+            failures.Add((seq, missReason));
         }
 
         onProgress?.Invoke(sequenceNumbers.Count, sequenceNumbers.Count);
@@ -407,7 +407,7 @@ public class MessageRequeueService : IMessageRequeueService, IAsyncDisposable
         }
     }
 
-    private async Task<ServiceBusClient?> GetOrCreateClientAsync(string connectionName)
+    protected virtual async Task<ServiceBusClient?> GetOrCreateClientAsync(string connectionName)
     {
         if (_client is null || _currentConnectionName != connectionName)
         {
