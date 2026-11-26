@@ -4,6 +4,15 @@ namespace AsbExplorer.Tests.Helpers;
 
 public class DisplayHelpersTests
 {
+    [Theory]
+    [InlineData(0, "Processed 0 of 3")]
+    [InlineData(1, "Processed 1 of 3")]
+    [InlineData(3, "Processed 3 of 3")]
+    public void FormatProgress_UsesCompletedCount(int completed, string expected)
+    {
+        Assert.Equal(expected, DisplayHelpers.FormatProgress(completed, 3));
+    }
+
     public class TruncateIdTests
     {
         [Fact]

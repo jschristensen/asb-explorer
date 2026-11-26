@@ -2,6 +2,8 @@ namespace AsbExplorer.Helpers;
 
 public static class DisplayHelpers
 {
+    public static string FormatProgress(int completed, int total) => $"Processed {completed} of {total}";
+
     public static string TruncateId(string id, int maxLength)
     {
         return id.Length > maxLength ? $"{id[..maxLength]}..." : id;

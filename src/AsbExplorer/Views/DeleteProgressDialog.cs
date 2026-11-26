@@ -1,4 +1,5 @@
 using Terminal.Gui;
+using AsbExplorer.Helpers;
 using AsbExplorer.Models;
 using System.Text;
 
@@ -168,7 +169,7 @@ public class DeleteProgressDialog : Dialog
     {
         Application.Invoke(() =>
         {
-            _progressLabel.Text = $"Processing {completed + 1} of {total}...";
+            _progressLabel.Text = DisplayHelpers.FormatProgress(completed, total);
             _progressBar.Fraction = (float)completed / total;
             SetNeedsDraw();
         });
