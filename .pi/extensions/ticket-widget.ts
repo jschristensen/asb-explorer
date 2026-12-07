@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { getMarkdownTheme } from '@earendil-works/pi-coding-agent';
-import { Markdown, matchesKey, truncateToWidth } from '@earendil-works/pi-tui';
+import { Markdown, Text, matchesKey, truncateToWidth } from '@earendil-works/pi-tui';
 import type { Component } from '@earendil-works/pi-tui';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 
@@ -21,6 +21,7 @@ const query = `WITH active AS (
 
 // Outcomes and actions are plain text, never terminal control sequences.
 const label = (v: unknown) => String(v).replace(/[\x00-\x1f\x7f-\x9f\s]+/g, ' ').trim();
+const bodyText = (v: unknown) => String(v ?? '').replace(/\r\n?/g, '\n').replace(/\t/g, '    ').replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, '');
 function snapshot(path: string, view: View) {
   if (!existsSync(path)) return;
   const db = new DatabaseSync(path, { readOnly: true });
@@ -30,20 +31,24 @@ function snapshot(path: string, view: View) {
     const tasks = rows.filter(r => r.id !== null);
     const done = tasks.filter(r => r.status === 'done').length;
     const title = `Ticket #${rows[0].ticket} · ${label(rows[0].outcome)}`;
-    const plan = String(rows[0].plan ?? '').replace(/\r\n?/g, '\n').replace(/\t/g, '    ').replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, '');
+    const plan = bodyText(rows[0].plan);
     const lines = [`${title}  [${done}/${tasks.length} done]  /ticket plan`, ...tasks.map(r => {
       const marker = r.status === 'done' ? '✓' : r.status === 'claimed' ? '▶' : '○';
       return `  ${marker} #${r.id} ${label(r.title ?? '') || label(r.action)}${r.status === 'claimed' ? ` (${label(r.worker)})` : ''}`;
     })];
-    return { title, plan: plan.trim() ? plan : 'No plan saved for this ticket.', lines };
+    const details = tasks.map(r => ({
+      title: [`Task #${r.id}`, label(r.title ?? '')].filter(Boolean).join(' · '),
+      body: bodyText(r.action),
+    }));
+    return { title, body: plan.trim() ? plan : 'No plan saved for this ticket.', lines, details };
   } finally { db.close(); }
 }
 
 type Ticket = NonNullable<ReturnType<typeof snapshot>>;
-async function showPlan(ctx: ExtensionContext, ticket: Ticket) {
-  if (ctx.mode === 'rpc') return ctx.ui.notify(`${ticket.title}\n\n${ticket.plan}`, 'info');
+async function showReader(ctx: ExtensionContext, doc: { title: string; body: string }, format: 'plain' | 'markdown') {
+  if (ctx.mode === 'rpc') return ctx.ui.notify(`${doc.title}\n\n${doc.body}`, 'info');
   await ctx.ui.custom<void>((tui, theme, _keys, close) => {
-    const markdown = new Markdown(ticket.plan, 0, 0, getMarkdownTheme());
+    const content = format === 'markdown' ? new Markdown(doc.body, 0, 0, getMarkdownTheme()) : new Text(doc.body, 0, 0);
     const border = (s: string) => theme.fg('warning', s);
     // Input listeners run before focus dispatch. Escape still dismisses the
     // reader if a subsequent click sends focus back to the editor.
@@ -54,18 +59,18 @@ async function showPlan(ctx: ExtensionContext, ticket: Ticket) {
     return {
       render(width) {
         const inner = Math.max(1, width - 6);
-        const body = markdown.render(inner);
+        const body = content.render(inner);
         page = Math.max(1, Math.floor(tui.terminal.rows * 0.8) - 6);
         last = Math.max(0, body.length - page);
         offset = Math.min(offset, last);
         const edge = (left: string, right: string) => border(left + '─'.repeat(Math.max(0, width - 2)) + right);
         const row = (s: string) => border('│') + '  ' + truncateToWidth(s, inner, '…', true) + '  ' + border('│');
         const hint = last ? '↑↓ scroll · PgUp/PgDn page · Esc close' : 'Esc close';
-        return [edge('╭', '╮'), row(theme.bold(ticket.title)), row(''), ...body.slice(offset, offset + page).map(row),
+        return [edge('╭', '╮'), row(theme.bold(doc.title)), row(''), ...body.slice(offset, offset + page).map(row),
           row(''), row(theme.fg('muted', hint)), edge('╰', '╯')].map(line => truncateToWidth(line, width));
       },
       dispose: unsubscribe,
-      invalidate() { markdown.invalidate(); },
+      invalidate() { content.invalidate(); },
       handleInput(data) {
         if (matchesKey(data, 'escape') || data === 'q') return close();
         const delta = matchesKey(data, 'down') ? 1 : matchesKey(data, 'up') ? -1 :
@@ -100,15 +105,18 @@ export default function register(pi: ExtensionAPI) {
     if (previous !== next) {
       if (!lines || ctx.mode === 'rpc') ctx.ui.setWidget(key, lines);
       else {
-        const rows = lines.length > 10 ? [...lines.slice(0, 10), `… ${lines.length - 10} more`] : lines;
+        const visible = lines.slice(0, 10);
+        const rows = lines.length > visible.length ? [...visible, `… ${lines.length - visible.length} more`] : visible;
         ctx.ui.setWidget(key, (): Component => ({
           render: width => rows.map(row => truncateToWidth(row, width)),
           invalidate() {},
           handleMouse(event) {
-            if (!ticket || event.y !== 0 || event.button !== 'left') return;
+            if (!ticket || event.button !== 'left' || event.y >= visible.length) return;
+            const doc = event.y === 0 ? ticket : ticket.details[event.y - 1];
+            if (!doc) return;
             // Fullscreen Pi synthesizes a click only after a handled press.
             if (event.type === 'press') return { handled: true };
-            if (event.type === 'click') { void showPlan(ctx, ticket).catch(() => ctx.ui.notify('Could not open ticket plan.', 'warning')); return { handled: true }; }
+            if (event.type === 'click') { void showReader(ctx, doc, event.y === 0 ? 'markdown' : 'plain').catch(() => ctx.ui.notify('Could not open details.', 'warning')); return { handled: true }; }
           },
         }));
       }
@@ -130,7 +138,7 @@ export default function register(pi: ExtensionAPI) {
       if (arg === 'plan') {
         const ticket = path && snapshot(path, view);
         if (!ticket) return ctx.ui.notify('No active ticket.', 'info');
-        return showPlan(ctx, ticket);
+        return showReader(ctx, ticket, 'markdown');
       }
       if (arg === 'auto') return save(ctx, { ...view, pinned: null });
       if (!/^\d+$/.test(arg) || !Number.isSafeInteger(Number(arg))) {

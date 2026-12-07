@@ -52,6 +52,11 @@ test('selects active work, opens the plan without folding tasks, pins per sessio
   shortcuts['ctrl+alt+t'].handler(ctx); assert.equal(lines, undefined);
   events.turn_end({},ctx); assert.equal(lines, undefined);
   commands.ticket.handler('toggle',ctx); assert.equal(lines.length, 2);
+  assert.equal(widget.handleMouse({ type:'press', button:'left', y:1 })?.handled, true);
+  widget.handleMouse({ type:'click', button:'left', y:1 });
+  const taskModal = stripTerminalSequences(planView.render(60).join('\n'));
+  assert.match(taskModal, /Task #1 · Compile app/); assert.match(taskModal, /Build/);
+  terminalInput('\x1b'); closed = false; focused = false;
   assert.equal(widget.handleMouse({ type:'press', button:'left', y:0 }).handled, true);
   widget.handleMouse({ type:'click', button:'left', y:0 }); assert.equal(lines.length, 2);
   const modal = stripTerminalSequences(planView.render(60).join('\n'));
