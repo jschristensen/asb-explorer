@@ -2,7 +2,8 @@ import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { matchesKey, truncateToWidth, wrapTextWithAnsi } from '@earendil-works/pi-tui';
+import { getMarkdownTheme } from '@earendil-works/pi-coding-agent';
+import { Markdown, matchesKey, truncateToWidth } from '@earendil-works/pi-tui';
 import type { Component } from '@earendil-works/pi-tui';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 
@@ -41,18 +42,30 @@ function snapshot(path: string, view: View) {
 type Ticket = NonNullable<ReturnType<typeof snapshot>>;
 async function showPlan(ctx: ExtensionContext, ticket: Ticket) {
   if (ctx.mode === 'rpc') return ctx.ui.notify(`${ticket.title}\n\n${ticket.plan}`, 'info');
-  await ctx.ui.custom<void>((tui, _theme, _keys, close) => {
+  await ctx.ui.custom<void>((tui, theme, _keys, close) => {
+    const markdown = new Markdown(ticket.plan, 0, 0, getMarkdownTheme());
+    const border = (s: string) => theme.fg('warning', s);
+    // Input listeners run before focus dispatch. Escape still dismisses the
+    // reader if a subsequent click sends focus back to the editor.
+    const unsubscribe = ctx.ui.onTerminalInput(data => {
+      if (matchesKey(data, 'escape')) { close(); return { consume: true }; }
+    });
     let offset = 0, page = 1, last = 0;
     return {
       render(width) {
-        const body = wrapTextWithAnsi(ticket.plan, Math.max(1, width));
-        page = Math.max(1, Math.floor(tui.terminal.rows * 0.7) - 2);
+        const inner = Math.max(1, width - 6);
+        const body = markdown.render(inner);
+        page = Math.max(1, Math.floor(tui.terminal.rows * 0.8) - 6);
         last = Math.max(0, body.length - page);
         offset = Math.min(offset, last);
-        return [truncateToWidth(ticket.title, width), ...body.slice(offset, offset + page),
-          truncateToWidth('↑↓ scroll · PgUp/PgDn page · Esc close', width)];
+        const edge = (left: string, right: string) => border(left + '─'.repeat(Math.max(0, width - 2)) + right);
+        const row = (s: string) => border('│') + '  ' + truncateToWidth(s, inner, '…', true) + '  ' + border('│');
+        const hint = last ? '↑↓ scroll · PgUp/PgDn page · Esc close' : 'Esc close';
+        return [edge('╭', '╮'), row(theme.bold(ticket.title)), row(''), ...body.slice(offset, offset + page).map(row),
+          row(''), row(theme.fg('muted', hint)), edge('╰', '╯')].map(line => truncateToWidth(line, width));
       },
-      invalidate() {},
+      dispose: unsubscribe,
+      invalidate() { markdown.invalidate(); },
       handleInput(data) {
         if (matchesKey(data, 'escape') || data === 'q') return close();
         const delta = matchesKey(data, 'down') ? 1 : matchesKey(data, 'up') ? -1 :
@@ -61,7 +74,7 @@ async function showPlan(ctx: ExtensionContext, ticket: Ticket) {
         if (delta) tui.requestRender();
       },
     };
-  }, { overlay: true, overlayOptions: { width: '80%' } });
+  }, { overlay: true, overlayOptions: { width: '80%' }, onHandle: handle => handle.focus() });
 }
 
 export default function register(pi: ExtensionAPI) {

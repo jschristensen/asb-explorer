@@ -53,7 +53,7 @@ Run `asb-explorer` and click "+ Add connection" to configure your Service Bus co
 In a trusted Pi session in this repo, `/reload` loads the ticket widget above the editor. It follows tickets with claimed tasks first, then open tasks (newest ticket breaks ties). No unfinished tasks means no automatic widget.
 
 - **Ctrl+Alt+T** or `/ticket toggle`: hide/show the entire widget without changing its pin.
-- Click the ticket header in fullscreen Pi, or use `/ticket plan` in either mode, to read the saved plan. Scroll with ↑/↓ or PgUp/PgDn and close with Esc. Opening the plan does not fold the tasks.
+- Click the ticket header in fullscreen Pi, or use `/ticket plan` in either mode, to read the saved plan in a focused Markdown dialog. Scroll with ↑/↓ or PgUp/PgDn; Esc dismisses it even if focus has moved back to the editor. Opening the plan does not fold the tasks.
 - `/ticket <id>`: pin a ticket for this session, even if it is complete.
 - `/ticket auto`: resume following active work.
 

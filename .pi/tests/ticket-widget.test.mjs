@@ -10,10 +10,15 @@ import { pathToFileURL } from 'node:url';
 // Resolve the same TUI package that the Pi extension loader provides.
 const piRequire = createRequire(join(execFileSync('npm', ['root','-g'], { encoding:'utf8' }).trim(), '@earendil-works/pi-coding-agent/package.json'));
 const tuiURL = pathToFileURL(piRequire.resolve('@earendil-works/pi-tui')).href;
+const sdkURL = pathToFileURL(piRequire.resolve('./dist/index.js')).href;
 registerHooks({ resolve(specifier, context, next) {
+  if (specifier === '@earendil-works/pi-coding-agent') return { url:sdkURL, shortCircuit:true };
   return specifier === '@earendil-works/pi-tui'
     ? { url: tuiURL, shortCircuit: true } : next(specifier, context);
 } });
+const { initTheme } = await import('@earendil-works/pi-coding-agent');
+initTheme('dark');
+const { stripTerminalSequences } = await import('@earendil-works/pi-tui');
 const { default: register } = await import('../extensions/ticket-widget.ts');
 
 test('selects active work, opens the plan without folding tasks, pins per session, and follows completion', t => {
@@ -21,9 +26,13 @@ test('selects active work, opens the plan without folding tasks, pins per sessio
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   execFileSync('git', ['init', '-q'], { cwd });
   const events = {}, commands = {}, shortcuts = {}, entries = [];
-  let lines, widget, planView;
+  let lines, widget, planView, terminalInput, focused = false, closed = false;
   const ctx = { cwd, hasUI: true, sessionManager: { getBranch: () => entries }, ui: {
-    custom(factory) { planView = factory({terminal:{rows:24}, requestRender(){}}, {}, {}, () => {}); },
+    onTerminalInput(fn) { terminalInput = fn; return () => { terminalInput = undefined; }; },
+    custom(factory, options) {
+      planView = factory({terminal:{rows:24}, requestRender(){}}, { fg:(_,s)=>s, bold:s=>s }, {}, () => { closed = true; planView.dispose?.(); });
+      options.onHandle?.({ focus() { focused = true; } });
+    },
     setWidget: (_, value) => { widget = typeof value === 'function' ? value() : undefined; lines = widget?.render(100) ?? value; }, notify() {},
   } };
   register({ on: (k,v) => events[k]=v, registerCommand: (k,v) => commands[k]=v,
@@ -34,7 +43,7 @@ test('selects active work, opens the plan without folding tasks, pins per sessio
   const db = new DatabaseSync(join(cwd,'.git/project-memory.sqlite3'));
   t.after(() => db.close());
   db.exec(readFileSync(new URL('../skills/project-memory/schema.sql', import.meta.url), 'utf8'));
-  db.exec(`INSERT INTO tickets(id,outcome,plan) VALUES(1,'First','Check dependencies\nRun tests'),(2,'Second',NULL);
+  db.exec(`INSERT INTO tickets(id,outcome,plan) VALUES(1,'First','**Check dependencies**\n\nRun tests'),(2,'Second',NULL);
     INSERT INTO tasks(ticket_id,action,done_when,worker,status) VALUES(1,'Build','works','A','claimed'),(2,'Test','passes',NULL,'open');`);
   events.turn_end({},ctx);
   assert.match(lines[0], /#1.*First/); assert.match(lines[1], /Build/);
@@ -43,7 +52,10 @@ test('selects active work, opens the plan without folding tasks, pins per sessio
   commands.ticket.handler('toggle',ctx); assert.equal(lines.length, 2);
   assert.equal(widget.handleMouse({ type:'press', button:'left', y:0 }).handled, true);
   widget.handleMouse({ type:'click', button:'left', y:0 }); assert.equal(lines.length, 2);
-  assert.match(planView.render(60).join('\n'), /Check dependencies\nRun tests/);
+  const modal = stripTerminalSequences(planView.render(60).join('\n'));
+  assert.match(modal, /╭─/); assert.match(modal, /│  Check dependencies/); assert.doesNotMatch(modal, /\*\*/);
+  assert.ok(focused); assert.deepEqual(terminalInput('\x1b'), { consume:true });
+  assert.ok(closed); assert.equal(terminalInput, undefined);
   commands.ticket.handler('2',ctx); assert.match(lines[0], /#2.*Second/);
   events.session_shutdown({},ctx); events.session_start({},ctx);
   assert.equal(lines.length,2); assert.match(lines[0], /#2/);
