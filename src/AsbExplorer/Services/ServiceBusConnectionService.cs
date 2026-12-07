@@ -1,20 +1,12 @@
-using Azure.Messaging.ServiceBus.Administration;
 using AsbExplorer.Models;
 
 namespace AsbExplorer.Services;
 
-public class ServiceBusConnectionService
+public class ServiceBusConnectionService(ConnectionStore connectionStore, ConnectionClients clients)
 {
-    private readonly ConnectionStore _connectionStore;
-
-    public ServiceBusConnectionService(ConnectionStore connectionStore)
-    {
-        _connectionStore = connectionStore;
-    }
-
     public IEnumerable<TreeNodeModel> GetConnections()
     {
-        return _connectionStore.Connections.Select(c => new TreeNodeModel(
+        return connectionStore.Connections.Select(c => new TreeNodeModel(
             Id: $"conn:{c.Name}",
             DisplayName: c.Name,
             NodeType: TreeNodeType.Namespace,
@@ -24,10 +16,10 @@ public class ServiceBusConnectionService
 
     public async IAsyncEnumerable<TreeNodeModel> GetQueuesAsync(string connectionName)
     {
-        var connection = _connectionStore.GetByName(connectionName);
-        if (connection is null) yield break;
+        await using var lease = await clients.AcquireAsync(connectionName);
+        if (lease is null) yield break;
 
-        var adminClient = new ServiceBusAdministrationClient(connection.ConnectionString);
+        var adminClient = lease.Administration;
 
         await foreach (var queue in adminClient.GetQueuesAsync())
         {
@@ -43,50 +35,50 @@ public class ServiceBusConnectionService
 
     public async Task<long> GetQueueMessageCountAsync(string connectionName, string queueName)
     {
-        var connection = _connectionStore.GetByName(connectionName);
-        if (connection is null) return -1;
+        await using var lease = await clients.AcquireAsync(connectionName);
+        if (lease is null) return -1;
 
-        var adminClient = new ServiceBusAdministrationClient(connection.ConnectionString);
+        var adminClient = lease.Administration;
         var props = await adminClient.GetQueueRuntimePropertiesAsync(queueName);
         return props.Value.ActiveMessageCount;
     }
 
     public async Task<long> GetSubscriptionMessageCountAsync(string connectionName, string topicName, string subscriptionName)
     {
-        var connection = _connectionStore.GetByName(connectionName);
-        if (connection is null) return -1;
+        await using var lease = await clients.AcquireAsync(connectionName);
+        if (lease is null) return -1;
 
-        var adminClient = new ServiceBusAdministrationClient(connection.ConnectionString);
+        var adminClient = lease.Administration;
         var props = await adminClient.GetSubscriptionRuntimePropertiesAsync(topicName, subscriptionName);
         return props.Value.ActiveMessageCount;
     }
 
     public async Task<long> GetQueueDlqMessageCountAsync(string connectionName, string queueName)
     {
-        var connection = _connectionStore.GetByName(connectionName);
-        if (connection is null) return -1;
+        await using var lease = await clients.AcquireAsync(connectionName);
+        if (lease is null) return -1;
 
-        var adminClient = new ServiceBusAdministrationClient(connection.ConnectionString);
+        var adminClient = lease.Administration;
         var props = await adminClient.GetQueueRuntimePropertiesAsync(queueName);
         return props.Value.DeadLetterMessageCount;
     }
 
     public async Task<long> GetSubscriptionDlqMessageCountAsync(string connectionName, string topicName, string subscriptionName)
     {
-        var connection = _connectionStore.GetByName(connectionName);
-        if (connection is null) return -1;
+        await using var lease = await clients.AcquireAsync(connectionName);
+        if (lease is null) return -1;
 
-        var adminClient = new ServiceBusAdministrationClient(connection.ConnectionString);
+        var adminClient = lease.Administration;
         var props = await adminClient.GetSubscriptionRuntimePropertiesAsync(topicName, subscriptionName);
         return props.Value.DeadLetterMessageCount;
     }
 
     public async IAsyncEnumerable<TreeNodeModel> GetTopicsAsync(string connectionName)
     {
-        var connection = _connectionStore.GetByName(connectionName);
-        if (connection is null) yield break;
+        await using var lease = await clients.AcquireAsync(connectionName);
+        if (lease is null) yield break;
 
-        var adminClient = new ServiceBusAdministrationClient(connection.ConnectionString);
+        var adminClient = lease.Administration;
 
         await foreach (var topic in adminClient.GetTopicsAsync())
         {
@@ -102,10 +94,10 @@ public class ServiceBusConnectionService
 
     public async IAsyncEnumerable<TreeNodeModel> GetSubscriptionsAsync(string connectionName, string topicName)
     {
-        var connection = _connectionStore.GetByName(connectionName);
-        if (connection is null) yield break;
+        await using var lease = await clients.AcquireAsync(connectionName);
+        if (lease is null) yield break;
 
-        var adminClient = new ServiceBusAdministrationClient(connection.ConnectionString);
+        var adminClient = lease.Administration;
 
         await foreach (var sub in adminClient.GetSubscriptionsAsync(topicName))
         {

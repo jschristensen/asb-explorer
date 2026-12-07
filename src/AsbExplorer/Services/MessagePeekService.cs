@@ -3,17 +3,8 @@ using AsbExplorer.Models;
 
 namespace AsbExplorer.Services;
 
-public class MessagePeekService : IAsyncDisposable
+public class MessagePeekService(ConnectionClients clients)
 {
-    private readonly ConnectionStore _connectionStore;
-    private ServiceBusClient? _client;
-    private string? _currentConnectionName;
-
-    public MessagePeekService(ConnectionStore connectionStore)
-    {
-        _connectionStore = connectionStore;
-    }
-
     public async Task<IReadOnlyList<PeekedMessage>> PeekMessagesAsync(
         string connectionName,
         string entityPath,
@@ -22,7 +13,8 @@ public class MessagePeekService : IAsyncDisposable
         int maxMessages = 50,
         long? fromSequenceNumber = null)
     {
-        var client = GetOrCreateClient(connectionName);
+        await using var lease = await clients.AcquireAsync(connectionName);
+        var client = lease?.Messaging;
         if (client is null)
         {
             return [];
@@ -93,33 +85,6 @@ public class MessagePeekService : IAsyncDisposable
                 ApplicationProperties: m.ApplicationProperties,
                 Body: m.Body
             )).ToList();
-        }
-    }
-
-    private ServiceBusClient? GetOrCreateClient(string connectionName)
-    {
-        if (_client is null || _currentConnectionName != connectionName)
-        {
-            _client?.DisposeAsync().AsTask().GetAwaiter().GetResult();
-
-            var connection = _connectionStore.GetByName(connectionName);
-            if (connection is null)
-            {
-                return null;
-            }
-
-            _client = new ServiceBusClient(connection.ConnectionString);
-            _currentConnectionName = connectionName;
-        }
-
-        return _client;
-    }
-
-    public async ValueTask DisposeAsync()
-    {
-        if (_client is not null)
-        {
-            await _client.DisposeAsync();
         }
     }
 }

@@ -7,6 +7,7 @@ using AsbExplorer.Themes;
 // Set up DI
 var services = new ServiceCollection();
 services.AddSingleton<ConnectionStore>();
+services.AddSingleton<ConnectionClients>();
 services.AddSingleton<FavoritesStore>();
 services.AddSingleton<SettingsStore>();
 services.AddSingleton<MessageFormatter>();
