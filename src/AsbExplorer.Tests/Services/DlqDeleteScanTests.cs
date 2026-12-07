@@ -24,6 +24,64 @@ public class DlqDeleteScanTests : IAsyncLifetime
         _dir.Delete(true);
     }
 
+    [Theory]
+    [InlineData("edit", false)]
+    [InlineData("environment", true)]
+    [InlineData("edit with failing close", false)]
+    [InlineData("remove", false)]
+    [InlineData("missing environment", true)]
+    public async Task Captured_rows_cannot_cross_connection_generations(string mutation, bool replay)
+    {
+        var variable = $"ASB_TEST_{Guid.NewGuid():N}";
+        try
+        {
+            var environment = mutation.Contains("environment");
+            Environment.SetEnvironmentVariable(variable, "first");
+            if (environment) await _profiles.ReplaceAsync("test", new("test", $"env:{variable}"));
+            var first = new Receiver(1);
+            var second = new Receiver(1);
+            var original = new Client(first) { FailDispose = mutation == "edit with failing close" };
+            var replacement = new Client(second);
+            await using var pool = new ConnectionClients(_profiles,
+                key => key == "first" ? original : replacement, _ => throw new NotSupportedException());
+            var peek = new MessagePeekService(pool);
+            var recovery = new MessageRequeueService(pool);
+            var address = new BrokerAddress("test", "queue", null, true);
+            var browse = new MessageBrowseSession((a, n) => peek.PeekMessagesAsync(a, n), _ => Task.FromResult(1L));
+            IReadOnlyList<PeekedMessage> visible = [];
+            browse.RowsLoaded += rows => visible = rows;
+            await browse.LoadAsync(address, 1);
+            var stale = Assert.IsType<BrowseSelection>(browse.Capture(visible));
+            Assert.True(first.Disposed); // No receiver survives the browse.
+            if (environment) Environment.SetEnvironmentVariable(variable, mutation == "environment" ? "second" : null);
+            else if (mutation == "remove") await _profiles.RemoveAsync("test");
+            else await _profiles.ReplaceAsync("test", new("test", "second"));
+
+            if (replay)
+            {
+                var outcome = Assert.Single(await stale.ReplayAsync(recovery, true, BinaryData.FromString("edited")));
+                Assert.Equal(ReplaySend.NotAttempted, outcome.Send);
+                Assert.Contains("refresh", outcome.SendError, StringComparison.OrdinalIgnoreCase);
+            }
+            else Assert.Contains("refresh", Assert.Single((await stale.DeleteAsync(recovery, null)).Failures).Error,
+                StringComparison.OrdinalIgnoreCase);
+            Assert.Empty(replacement.Sender.Sends);
+            Assert.Empty(second.Completions);
+            Assert.False(second.Disposed);
+            Assert.Empty(first.Completions);
+            Assert.Empty(original.Sender.Sends);
+
+            if (mutation == "missing environment") Environment.SetEnvironmentVariable(variable, "second");
+            if (mutation == "remove") await _profiles.AddAsync(new("test", "second"));
+            await browse.LoadAsync(address, 1);
+            var fresh = Assert.IsType<BrowseSelection>(browse.Capture(visible));
+            if (replay) Assert.Equal(ReplayRemoval.Confirmed, Assert.Single(await fresh.ReplayAsync(recovery, true)).Removal);
+            else Assert.Equal(1, (await fresh.DeleteAsync(recovery, null)).SuccessCount);
+            Assert.Equal([1L], second.Completions);
+        }
+        finally { Environment.SetEnvironmentVariable(variable, null); }
+    }
+
     [Fact]
     public async Task Rotated_profile_handles_new_recovery_while_original_finishes_lock_cleanup()
     {
@@ -33,7 +91,7 @@ public class DlqDeleteScanTests : IAsyncLifetime
         await using var pool = new ConnectionClients(_profiles,
             key => key == "first" ? original : new Client(replacement), _ => throw new NotSupportedException());
         var recovery = new MessageRequeueService(pool);
-        var removing = recovery.DeleteMessagesAsync("test", "queue", null, [Message(2), Message(3)]);
+        var removing = recovery.DeleteMessagesAsync(new("test", "queue", null, true), await Rows(pool, 2, 3));
         try
         {
             await held.Abandoning.Task.WaitAsync(TimeSpan.FromSeconds(5));
@@ -120,8 +178,9 @@ public class DlqDeleteScanTests : IAsyncLifetime
     [InlineData(true)]
     public async Task Receiver_close_failure_preserves_settlements(bool replay)
     {
-        var service = Service(new Receiver(2) { FailCompletion = 2, FailDispose = true });
-        var selection = new BrowseSelection(new("test", "queue", null, true), [Message(1), Message(2)]);
+        var pool = Pool(new Receiver(2) { FailCompletion = 2, FailDispose = true });
+        var service = new MessageRequeueService(pool);
+        var selection = new BrowseSelection(new("test", "queue", null, true), await Rows(pool, 1, 2));
         if (replay)
         {
             var outcomes = await selection.ReplayAsync(service, true);
@@ -145,8 +204,7 @@ public class DlqDeleteScanTests : IAsyncLifetime
     {
         using var cts = new CancellationTokenSource();
         var receiver = new Receiver(3) { WaitForCancellation = 2 };
-        var result = await Service(receiver).DeleteMessagesAsync("test", "queue", null,
-            [Message(1), Message(2), Message(4)], (_, _) => cts.Cancel(), cts.Token);
+        var result = await Delete(receiver, [1, 2, 4], (_, _) => cts.Cancel(), cts.Token);
 
         Assert.Equal((1, 2), (result.SuccessCount, result.FailureCount));
         var failures = result.Failures.ToDictionary(f => f.SequenceNumber, f => f.Error);
@@ -161,8 +219,7 @@ public class DlqDeleteScanTests : IAsyncLifetime
     {
         using var cts = new CancellationTokenSource();
         var receiver = new Receiver(2) { AfterReceive = cts.Cancel };
-        var deleting = Service(receiver).DeleteMessagesAsync("test", "queue", null,
-            [Message(1), Message(3)], cancellationToken: cts.Token);
+        var deleting = Delete(receiver, [1, 3], null, cancellationToken: cts.Token);
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => deleting);
         Assert.Empty(receiver.Completions);
@@ -184,25 +241,38 @@ public class DlqDeleteScanTests : IAsyncLifetime
     public async Task Delete_finishes_progress_for_the_whole_selection_including_misses()
     {
         var progress = new ConcurrentQueue<(int, int)>();
-        var result = await Service(new Receiver(3)).DeleteMessagesAsync("test", "queue", null,
-            [Message(1), Message(3), Message(4)], (current, total) => progress.Enqueue((current, total)));
+        var result = await Delete(new Receiver(3), [1, 3, 4], (current, total) => progress.Enqueue((current, total)));
 
         Assert.Equal(2, result.SuccessCount);
         Assert.Equal(4, Assert.Single(result.Failures).SequenceNumber);
         Assert.Equal((3, 3), progress.Last());
     }
 
-    private static PeekedMessage Message(long seq) => new("id", seq, default, null, 0, null, null, null, TimeSpan.FromDays(1), null,
-        new Dictionary<string, object>(), BinaryData.FromString("{}"));
+    private static async Task<PeekedMessage[]> Rows(ConnectionClients pool, params long[] selected)
+    {
+        await using var lease = await pool.AcquireAsync("test");
+        return selected.Select(seq => new PeekedMessage("id", seq, default, null, 0, null, null, null,
+            TimeSpan.FromDays(1), null, new Dictionary<string, object>(), BinaryData.FromString("{}"))
+            { ConnectionGeneration = lease!.GenerationId }).ToArray();
+    }
 
-    private Task<BulkRequeueResult> Delete(Receiver receiver, params long[] selected) =>
-        Service(receiver).DeleteMessagesAsync("test", "queue", null, selected.Select(Message).ToArray());
+    private Task<BulkRequeueResult> Delete(Receiver receiver, params long[] selected) => Delete(receiver, selected, null);
 
-    private MessageRequeueService Service(Receiver receiver)
+    private async Task<BulkRequeueResult> Delete(Receiver receiver, long[] selected, Action<int, int>? progress,
+        CancellationToken cancellationToken = default)
+    {
+        var pool = Pool(receiver);
+        return await new MessageRequeueService(pool).DeleteMessagesAsync(new("test", "queue", null, true),
+            await Rows(pool, selected), progress, cancellationToken);
+    }
+
+    private MessageRequeueService Service(Receiver receiver) => new(Pool(receiver));
+
+    private ConnectionClients Pool(Receiver receiver)
     {
         var pool = new ConnectionClients(_profiles, _ => new Client(receiver), _ => throw new NotSupportedException());
         _pools.Add(pool);
-        return new MessageRequeueService(pool);
+        return pool;
     }
 
     private sealed class Client(Receiver receiver) : ServiceBusClient
@@ -210,7 +280,8 @@ public class DlqDeleteScanTests : IAsyncLifetime
         public bool Disposed;
         public bool FailDispose;
         public override ValueTask DisposeAsync() { Disposed = true; return FailDispose ? ValueTask.FromException(new IOException("client close")) : default; }
-        public override ServiceBusSender CreateSender(string queueOrTopicName) => new MessageReplayTests.Sender(2);
+        public MessageReplayTests.Sender Sender { get; } = new(2);
+        public override ServiceBusSender CreateSender(string queueOrTopicName) => Sender;
 
         public override ServiceBusReceiver CreateReceiver(string topicName, string subscriptionName, ServiceBusReceiverOptions options)
         {
@@ -233,6 +304,9 @@ public class DlqDeleteScanTests : IAsyncLifetime
         public bool Disposed;
         public TaskCompletionSource? Gate;
         public TaskCompletionSource Abandoning = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override Task<IReadOnlyList<ServiceBusReceivedMessage>> PeekMessagesAsync(int maxMessages, long? fromSequenceNumber, CancellationToken cancellationToken) =>
+            Task.FromResult<IReadOnlyList<ServiceBusReceivedMessage>>([ServiceBusModelFactory.ServiceBusReceivedMessage(sequenceNumber: 1, messageId: "same-id", timeToLive: TimeSpan.FromDays(1), body: BinaryData.FromString("{}"))]);
 
         public override Task<IReadOnlyList<ServiceBusReceivedMessage>> ReceiveMessagesAsync(int maxMessages, TimeSpan? maxWaitTime, CancellationToken cancellationToken)
         {

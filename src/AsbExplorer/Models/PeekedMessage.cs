@@ -15,5 +15,6 @@ public record PeekedMessage(
     BinaryData Body
 )
 {
+    public Guid ConnectionGeneration { get; init; }
     public long BodySizeBytes => Body.ToMemory().Length;
 }

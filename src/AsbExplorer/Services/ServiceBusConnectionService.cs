@@ -33,6 +33,18 @@ public class ServiceBusConnectionService(ConnectionStore connectionStore, Connec
         }
     }
 
+    public Task<long> GetMessageCountAsync(BrokerAddress address)
+    {
+        var (connection, entity, topic, deadLetter) = address;
+        return (topic, deadLetter) switch
+        {
+            (null, false) => GetQueueMessageCountAsync(connection, entity),
+            (null, true) => GetQueueDlqMessageCountAsync(connection, entity),
+            (_, false) => GetSubscriptionMessageCountAsync(connection, topic, entity),
+            (_, true) => GetSubscriptionDlqMessageCountAsync(connection, topic, entity)
+        };
+    }
+
     public async Task<long> GetQueueMessageCountAsync(string connectionName, string queueName)
     {
         await using var lease = await clients.AcquireAsync(connectionName);

@@ -14,7 +14,6 @@ public class MainWindow : Window
     private readonly MessageDetailView _messageDetail;
     private readonly MessageBrowseSession _browse;
     private readonly IMessageRequeueService _requeueService;
-    private readonly ServiceBusConnectionService _connectionService;
     private readonly MessageFormatter _formatter;
     private readonly FavoritesStore _favoritesStore;
     private readonly ConnectionStore _connectionStore;
@@ -54,11 +53,9 @@ public class MainWindow : Window
         MessageExportService exportService)
     {
         Title = $"Azure Service Bus Explorer ({Application.QuitKey} to quit)";
-        _browse = new((address, limit) => Task.Run(() => peekService.PeekMessagesAsync(
-            address.ConnectionName, address.EntityPath, address.TopicName, address.IsDeadLetter, limit)),
-            GetTotalMessageCountAsync);
+        _browse = new((address, limit) => Task.Run(() => peekService.PeekMessagesAsync(address, limit)),
+            connectionService.GetMessageCountAsync);
         _requeueService = requeueService;
-        _connectionService = connectionService;
         _formatter = formatter;
         _favoritesStore = favoritesStore;
         _connectionStore = connectionStore;
@@ -682,18 +679,6 @@ public class MainWindow : Window
         var invalid = Path.GetInvalidFileNameChars();
         var sanitized = new string(name.Select(c => invalid.Contains(c) ? '-' : c).ToArray());
         return sanitized.ToLowerInvariant();
-    }
-
-    private Task<long> GetTotalMessageCountAsync(BrokerAddress address)
-    {
-        var (connection, entity, topic, deadLetter) = address;
-        return (topic, deadLetter) switch
-        {
-            (null, false) => _connectionService.GetQueueMessageCountAsync(connection, entity),
-            (null, true) => _connectionService.GetQueueDlqMessageCountAsync(connection, entity),
-            (_, false) => _connectionService.GetSubscriptionMessageCountAsync(connection, topic, entity),
-            (_, true) => _connectionService.GetSubscriptionDlqMessageCountAsync(connection, topic, entity)
-        };
     }
 
     private void HandleRefreshKey()

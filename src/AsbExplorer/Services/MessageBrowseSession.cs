@@ -57,7 +57,7 @@ public sealed class MessageBrowseSession(
 public sealed record BrowseSelection(BrokerAddress Source, IReadOnlyList<PeekedMessage> Messages)
 {
     public Task<BulkRequeueResult> DeleteAsync(IMessageRequeueService service, Action<int, int>? progress) =>
-        service.DeleteMessagesAsync(Source.ConnectionName, Source.EntityPath, Source.TopicName, Messages, progress);
+        service.DeleteMessagesAsync(Source, Messages, progress);
 
     public Task<IReadOnlyList<ReplayOutcome>> ReplayAsync(IMessageRequeueService service, bool remove,
         BinaryData? editedBody = null) => service.ReplayAsync(Source, editedBody is null

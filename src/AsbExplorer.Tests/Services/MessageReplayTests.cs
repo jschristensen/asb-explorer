@@ -55,7 +55,9 @@ public class MessageReplayTests
             var client = new Client(sender);
             await using var pool = new ConnectionClients(profiles, _ => client, _ => throw new NotSupportedException());
             IMessageRequeueService service = new MessageRequeueService(pool);
-            var selection = new BrowseSelection(new("test", "sub", "topic", true), [Message(1)]);
+            await using var lease = await pool.AcquireAsync("test");
+            var selection = new BrowseSelection(new("test", "sub", "topic", true),
+                [Message(1) with { ConnectionGeneration = lease!.GenerationId }]);
             var result = await selection.ReplayAsync(service, true, BinaryData.FromString("edited"));
 
             Assert.Equal("topic", client.PublishDestination);
@@ -82,7 +84,7 @@ public class MessageReplayTests
             var client = new Client(sender);
             await using var pool = new ConnectionClients(profiles, _ => client, _ => throw new NotSupportedException());
             var peek = new MessagePeekService(pool);
-            var browse = new MessageBrowseSession((a, n) => peek.PeekMessagesAsync(a.ConnectionName, a.EntityPath, a.TopicName, a.IsDeadLetter, n),
+            var browse = new MessageBrowseSession((a, n) => peek.PeekMessagesAsync(a, n),
                 _ => Task.FromResult(3L));
             IReadOnlyList<PeekedMessage> visible = [];
             browse.RowsLoaded += rows => visible = rows;

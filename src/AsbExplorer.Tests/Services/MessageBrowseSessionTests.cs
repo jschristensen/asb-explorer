@@ -86,10 +86,10 @@ public class MessageBrowseSessionTests
     {
         public Task<IReadOnlyList<ReplayOutcome>> ReplayAsync(BrokerAddress source, IReadOnlyList<ReplayMessage> messages, bool removeOriginals) => throw new NotSupportedException();
         public Dictionary<BrokerAddress, List<PeekedMessage>> Rows { get; } = [];
-        public Task<BulkRequeueResult> DeleteMessagesAsync(string connectionName, string entityPath, string? topicName,
+        public Task<BulkRequeueResult> DeleteMessagesAsync(BrokerAddress source,
             IReadOnlyList<PeekedMessage> messages, Action<int, int>? onProgress = null, CancellationToken cancellationToken = default)
         {
-            var target = Rows[new(connectionName, entityPath, topicName, true)];
+            var target = Rows[source];
             var removed = target.RemoveAll(row => messages.Any(m => m.SequenceNumber == row.SequenceNumber));
             return Task.FromResult(new BulkRequeueResult(removed, 0, []));
         }

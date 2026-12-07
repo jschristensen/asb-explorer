@@ -1,3 +1,4 @@
+using AsbExplorer.Models;
 using Azure.Messaging.ServiceBus;
 using Azure.Messaging.ServiceBus.Administration;
 
@@ -20,16 +21,32 @@ public sealed class ConnectionClients : IAsyncDisposable
         Func<string, ServiceBusAdministrationClient> administration)
         => (_profiles, _messaging, _administration) = (profiles, messaging, administration);
 
-    public async ValueTask<Lease?> AcquireAsync(string name)
+    public ValueTask<Lease?> AcquireAsync(string name) => AcquireAsync(name, expectedGeneration: null);
+
+    internal ValueTask<Lease?> AcquireForRowsAsync(string name, IEnumerable<PeekedMessage> rows)
+    {
+        using var items = rows.GetEnumerator();
+        if (!items.MoveNext()) return default;
+        var expected = items.Current.ConnectionGeneration;
+        while (items.MoveNext())
+            if (items.Current.ConnectionGeneration != expected) return default;
+        return AcquireAsync(name, expected);
+    }
+
+    private async ValueTask<Lease?> AcquireAsync(string name, Guid? expectedGeneration)
     {
         Generation? retired = null;
         Lease? lease = null;
+        InvalidOperationException? unresolved = null;
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_closed, this);
-            var key = _profiles.GetByName(name)?.ConnectionString;
+            var profile = _profiles.GetByName(name);
+            string? key = null;
+            try { key = profile?.ConnectionString; }
+            catch (InvalidOperationException ex) { unresolved = ex; }
             _current.TryGetValue(name, out var current);
-            if (current != null && !current.Matches(key))
+            if (current != null && !current.Matches(profile, key))
             {
                 _current.Remove(name);
                 retired = current;
@@ -37,14 +54,21 @@ public sealed class ConnectionClients : IAsyncDisposable
             }
             if (key != null)
             {
-                current ??= _current[name] = new(key, _messaging, _administration);
-                lease = new Lease(current);
+                current ??= _current[name] = new(profile!, key, _messaging, _administration);
+                if (expectedGeneration == null || current.Id == expectedGeneration)
+                    lease = new Lease(current);
             }
         }
         try
         {
             if (retired != null) await retired.ReleaseAsync().ConfigureAwait(false);
+            if (unresolved != null && expectedGeneration == null) throw unresolved;
             return lease;
+        }
+        catch when (expectedGeneration != null && lease == null)
+        {
+            // Retiring the old client failed, but the captured generation is still stale.
+            return null;
         }
         catch
         {
@@ -65,12 +89,13 @@ public sealed class ConnectionClients : IAsyncDisposable
         await Task.WhenAll(entries.Select(e => e.ReleaseAsync().AsTask())).ConfigureAwait(false);
     }
 
-    internal sealed class Generation(string key, Func<string, ServiceBusClient> messaging,
+    internal sealed class Generation(ServiceBusConnection profile, string key, Func<string, ServiceBusClient> messaging,
         Func<string, ServiceBusAdministrationClient> administration)
     {
         internal readonly Lazy<ServiceBusClient> Messaging = new(() => messaging(key));
         internal readonly Lazy<ServiceBusAdministrationClient> Administration = new(() => administration(key));
-        internal bool Matches(string? resolved) => key == resolved;
+        internal Guid Id { get; } = Guid.NewGuid();
+        internal bool Matches(ServiceBusConnection? current, string? resolved) => ReferenceEquals(current, profile) && key == resolved;
         private int _references = 1;
         internal void Retain() => Interlocked.Increment(ref _references);
         internal ValueTask ReleaseAsync() => Interlocked.Decrement(ref _references) == 0 && Messaging.IsValueCreated
@@ -81,6 +106,7 @@ public sealed class ConnectionClients : IAsyncDisposable
     {
         private Generation? _entry;
         internal Lease(Generation entry) { entry.Retain(); _entry = entry; }
+        public Guid GenerationId => Entry.Id;
         public ServiceBusClient Messaging => Entry.Messaging.Value;
         public ServiceBusAdministrationClient Administration => Entry.Administration.Value;
         private Generation Entry => _entry ?? throw new ObjectDisposedException(nameof(Lease));

@@ -57,9 +57,7 @@ public interface IMessageRequeueService
     /// Delete multiple messages from DLQ.
     /// </summary>
     Task<BulkRequeueResult> DeleteMessagesAsync(
-        string connectionName,
-        string entityPath,
-        string? topicName,
+        BrokerAddress source,
         IReadOnlyList<PeekedMessage> messages,
         Action<int, int>? onProgress = null,
         CancellationToken cancellationToken = default);

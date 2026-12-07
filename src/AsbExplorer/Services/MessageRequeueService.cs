@@ -42,6 +42,7 @@ public class MessageRequeueService(ConnectionClients clients) : IMessageRequeueS
         return CompleteFromDlqAsync(connectionName, subscriptionName, topicName, sequenceNumber);
     }
 
+    private const string RefreshRequired = "Connection profile changed or is unavailable; refresh the message list before retrying.";
     private const int MaxConcurrency = 10;
 
     public async Task<BulkRequeueResult> RequeueMessagesAsync(
@@ -72,11 +73,12 @@ public class MessageRequeueService(ConnectionClients clients) : IMessageRequeueS
         {
             if (removeOriginals && !source.IsDeadLetter)
                 throw new InvalidOperationException("Removal requires a dead-letter source.");
-            await using var lease = await clients.AcquireAsync(source.ConnectionName);
-            var client = lease?.Messaging ?? throw new InvalidOperationException("Connection not found");
+            await using var lease = await clients.AcquireForRowsAsync(source.ConnectionName, messages.Select(m => m.Original));
+            if (lease is null) throw new InvalidOperationException(RefreshRequired);
+            var client = lease.Messaging;
             await using var sender = client.CreateSender(source.TopicName ?? source.EntityPath);
             results = await MessageReplay.RunAsync(sender, messages, removeOriginals
-                ? ids => RemoveFromDlqAsync(client, source.EntityPath, source.TopicName, ids)
+                ? ids => RemoveFromDlqAsync(client, source, ids)
                 : null);
         }
         catch (Exception ex)
@@ -89,9 +91,7 @@ public class MessageRequeueService(ConnectionClients clients) : IMessageRequeueS
     }
 
     public async Task<BulkRequeueResult> DeleteMessagesAsync(
-        string connectionName,
-        string entityPath,
-        string? topicName,
+        BrokerAddress source,
         IReadOnlyList<PeekedMessage> messages,
         Action<int, int>? onProgress = null,
         CancellationToken cancellationToken = default)
@@ -101,7 +101,11 @@ public class MessageRequeueService(ConnectionClients clients) : IMessageRequeueS
 
         var sequenceNumbers = messages.Select(m => m.SequenceNumber).ToHashSet();
 
-        return await RemoveWithLeaseAsync(connectionName, entityPath, topicName, sequenceNumbers, onProgress, cancellationToken);
+        if (!source.IsDeadLetter) throw new InvalidOperationException("Removal requires a dead-letter source.");
+        var lease = await clients.AcquireForRowsAsync(source.ConnectionName, messages);
+        if (lease is null) return new(0, sequenceNumbers.Count, sequenceNumbers.Select(seq => (seq, RefreshRequired)).ToArray());
+        return await RemoveAndCloseAsync(lease, () => RemoveFromDlqAsync(lease.Messaging, source,
+            sequenceNumbers, onProgress, cancellationToken));
     }
 
     private async Task<BulkRequeueResult> RemoveWithLeaseAsync(string connectionName, string entityPath,
@@ -109,8 +113,8 @@ public class MessageRequeueService(ConnectionClients clients) : IMessageRequeueS
         CancellationToken cancellationToken = default)
     {
         var lease = await clients.AcquireAsync(connectionName);
-        return await RemoveAndCloseAsync(lease, () => RemoveFromDlqAsync(lease?.Messaging, entityPath,
-            topicName, sequenceNumbers, onProgress, cancellationToken));
+        return await RemoveAndCloseAsync(lease, () => RemoveFromDlqAsync(lease?.Messaging,
+            new(connectionName, entityPath, topicName, true), sequenceNumbers, onProgress, cancellationToken));
     }
 
     private static async Task<BulkRequeueResult> RemoveAndCloseAsync(IAsyncDisposable? resource, Func<Task<BulkRequeueResult>> remove)
@@ -127,8 +131,7 @@ public class MessageRequeueService(ConnectionClients clients) : IMessageRequeueS
 
     private static async Task<BulkRequeueResult> RemoveFromDlqAsync(
         ServiceBusClient? client,
-        string entityPath,
-        string? topicName,
+        BrokerAddress source,
         HashSet<long> sequenceNumbers,
         Action<int, int>? onProgress = null,
         CancellationToken cancellationToken = default)
@@ -139,9 +142,9 @@ public class MessageRequeueService(ConnectionClients clients) : IMessageRequeueS
             return new BulkRequeueResult(0, sequenceNumbers.Count, connectionFailures);
         }
 
-        var receiver = topicName is not null
-            ? client.CreateReceiver(topicName, entityPath, DlqReceiverOptions)
-            : client.CreateReceiver(entityPath, DlqReceiverOptions);
+        var receiver = source.TopicName is { } topic
+            ? client.CreateReceiver(topic, source.EntityPath, DlqReceiverOptions)
+            : client.CreateReceiver(source.EntityPath, DlqReceiverOptions);
 
         return await RemoveAndCloseAsync(receiver, () => SettleSelectedAsync(receiver, sequenceNumbers, onProgress, cancellationToken));
     }

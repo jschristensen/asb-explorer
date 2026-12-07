@@ -67,6 +67,21 @@ public sealed class ConnectionClientsTests : IDisposable
     }
 
     [Fact]
+    public async Task Removing_and_restoring_the_same_profile_without_an_intervening_lease_retires_its_generation()
+    {
+        var profiles = new ConnectionStore(Path.Combine(_dir.FullName, "profiles.json"));
+        await profiles.LoadAsync();
+        var profile = new ServiceBusConnection("A", "offline");
+        await profiles.AddAsync(profile);
+        await using var pool = new ConnectionClients(profiles);
+        await using var before = await pool.AcquireAsync("A");
+        await profiles.RemoveAsync("A");
+        await profiles.AddAsync(profile);
+        await using var after = await pool.AcquireAsync("A");
+        Assert.NotEqual(before!.GenerationId, after!.GenerationId);
+    }
+
+    [Fact]
     public async Task Broker_consumers_do_not_open_clients_for_a_removed_profile()
     {
         var profiles = new ConnectionStore(Path.Combine(_dir.FullName, "profiles.json"));
@@ -77,7 +92,7 @@ public sealed class ConnectionClientsTests : IDisposable
         var peek = new MessagePeekService(clients);
         var admin = new ServiceBusConnectionService(profiles, clients);
         await profiles.RemoveAsync("A");
-        Assert.Empty(await peek.PeekMessagesAsync("A", "queue", null, false));
+        Assert.Empty(await peek.PeekMessagesAsync(new("A", "queue", null, false)));
         Assert.Equal(-1, await admin.GetQueueMessageCountAsync("A", "queue"));
     }
 }

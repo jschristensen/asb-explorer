@@ -58,7 +58,7 @@ public record ServiceBusConnection(string Name, [property: JsonPropertyName("Con
 public class ConnectionStore
 {
     private readonly string _filePath;
-    private List<ServiceBusConnection> _connections = [];
+    private volatile List<ServiceBusConnection> _connections = [];
     private readonly SemaphoreSlim _fileGate = new(1);
     private bool _canSave;
 
@@ -122,7 +122,8 @@ public class ConnectionStore
                     throw new ArgumentException("Enter a profile name and a connection string or valid environment reference.");
                 if (updated.Any(c => c.Name.Equals(replacement.Name, StringComparison.OrdinalIgnoreCase)))
                     throw new InvalidOperationException($"A connection profile named '{replacement.Name}' already exists.");
-                updated.Add(replacement);
+                // Each published profile instance identifies one revision, even when re-adding the same input.
+                updated.Add(replacement with { });
             }
             Directory.CreateDirectory(Path.GetDirectoryName(_filePath)!);
             var temp = $"{_filePath}.{Guid.NewGuid():N}.tmp";
