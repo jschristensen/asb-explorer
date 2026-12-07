@@ -37,7 +37,9 @@ Extract and add to your PATH.
 
 ## Usage
 
-Run `asb-explorer` and click "+ Add connection" to configure your Service Bus connection string.
+Run `asb-explorer` and click "+ Add connection". To keep the connection string out of the profile file, set an environment variable in the environment that launches the app and enter its reference, for example `env:ASB_CONNECTION`. Only the reference is saved; the app reads the variable when opening a broker connection. Variable names may contain ASCII letters, digits and underscores and cannot begin with a digit.
+
+You can still enter a connection string directly, but it is saved in plaintext. Existing plaintext profiles continue to work and are not automatically migrated. If `~/.config/asb-explorer/connections.json` is invalid or unreadable, startup reports the file rather than overwriting it. Back it up, repair its JSON or permissions, and restart.
 
 ## Keyboard Shortcuts
 

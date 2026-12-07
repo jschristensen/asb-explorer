@@ -1,3 +1,4 @@
+using AsbExplorer.Services;
 using Terminal.Gui;
 
 namespace AsbExplorer.Views;
@@ -45,7 +46,7 @@ public class AddConnectionDialog : Dialog
 
         var connLabel = new Label
         {
-            Text = "Connection String:",
+            Text = "Connection string or environment reference (env:VARIABLE_NAME):",
             X = 1,
             Y = 4
         };
@@ -55,7 +56,7 @@ public class AddConnectionDialog : Dialog
             X = 1,
             Y = 5,
             Width = Dim.Fill(1),
-            Secret = false,
+            Secret = true,
             Text = existingConnectionString ?? ""
         };
 
@@ -82,9 +83,9 @@ public class AddConnectionDialog : Dialog
                 return;
             }
 
-            if (string.IsNullOrWhiteSpace(_connectionStringField.Text))
+            if (!ServiceBusConnection.IsValidInput(_connectionStringField.Text))
             {
-                MessageBox.ErrorQuery("Error", "Connection string is required", "OK");
+                MessageBox.ErrorQuery("Error", "Enter a connection string or an environment reference like env:ASB_CONNECTION.", "OK");
                 FocusField(_connectionStringField);
                 e.Cancel = true;
                 return;
