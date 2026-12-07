@@ -41,6 +41,56 @@ public class MessageReplayTests
         Assert.Single(sender.Sends);
     }
 
+    [Fact]
+    public async Task Service_reports_partial_transfer_and_settlement_to_the_caller_at_the_subscription_source()
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            var profiles = new ConnectionStore(Path.Combine(directory.FullName, "profiles.json"));
+            await profiles.LoadAsync();
+            await profiles.AddAsync(new("test", "offline"));
+            var sender = new Sender(capacity: 1, failBatch: 2);
+            var client = new Client(sender);
+            await using var pool = new ConnectionClients(profiles, _ => client, _ => throw new NotSupportedException());
+            IMessageRequeueService service = new MessageRequeueService(pool);
+            var result = await service.ReplayAsync(new("test", "sub", "topic", true),
+                [new(Message(1), BinaryData.FromString("edited")), new(Message(2)), new(Message(3))], true);
+
+            Assert.Equal("topic", client.PublishDestination);
+            Assert.Equal(("topic", "sub", SubQueue.DeadLetter), client.RemovalSource);
+            Assert.Equal([ReplaySend.Acknowledged, ReplaySend.Unknown, ReplaySend.NotAttempted], result.Select(o => o.Send));
+            Assert.Equal([ReplayRemoval.Unconfirmed, ReplayRemoval.NotAttempted, ReplayRemoval.NotAttempted], result.Select(o => o.Removal));
+            Assert.Contains("not currently receivable", result[0].RemovalError);
+            Assert.Equal("edited", sender.Sends[0][0].Body.ToString());
+        }
+        finally { directory.Delete(true); }
+    }
+
+    private sealed class Client(Sender sender) : ServiceBusClient
+    {
+        public string? PublishDestination;
+        public (string, string, SubQueue) RemovalSource;
+        public override ServiceBusSender CreateSender(string queueOrTopicName)
+        {
+            PublishDestination = queueOrTopicName;
+            return sender;
+        }
+        public override ServiceBusReceiver CreateReceiver(string topicName, string subscriptionName, ServiceBusReceiverOptions options)
+        {
+            RemovalSource = (topicName, subscriptionName, options.SubQueue);
+            return new EmptyReceiver();
+        }
+        public override ValueTask DisposeAsync() => default;
+    }
+
+    private sealed class EmptyReceiver : ServiceBusReceiver
+    {
+        public override Task<IReadOnlyList<ServiceBusReceivedMessage>> ReceiveMessagesAsync(int maxMessages,
+            TimeSpan? maxWaitTime, CancellationToken cancellationToken) => Task.FromResult<IReadOnlyList<ServiceBusReceivedMessage>>([]);
+        public override ValueTask DisposeAsync() => default;
+    }
+
     private static PeekedMessage Message(int i) => new($"id-{i}", i, DateTimeOffset.UtcNow, null, 0,
         null, null, null, TimeSpan.FromDays(1), null, new Dictionary<string, object>(), BinaryData.FromString("original"));
 
@@ -48,6 +98,8 @@ public class MessageReplayTests
     {
         private readonly Dictionary<ServiceBusMessageBatch, List<ServiceBusMessage>> _batches = [];
         public List<List<ServiceBusMessage>> Sends { get; } = [];
+
+        public override ValueTask DisposeAsync() => default;
 
         public override ValueTask<ServiceBusMessageBatch> CreateMessageBatchAsync(CancellationToken cancellationToken = default)
         {

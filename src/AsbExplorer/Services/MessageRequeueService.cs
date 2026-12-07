@@ -52,43 +52,40 @@ public class MessageRequeueService(ConnectionClients clients) : IMessageRequeueS
         bool removeOriginals,
         Action<int, int>? onProgress = null)
     {
-        if (messages.Count == 0)
-            return new BulkRequeueResult(0, 0, []);
-
-        // Phase 1: Batch send all messages
         onProgress?.Invoke(0, messages.Count);
-        ConnectionClients.Lease? acquired;
-        try { acquired = await clients.AcquireAsync(connectionName); }
+        var results = await ReplayAsync(new(connectionName, entityPath, topicName, true),
+            messages.Select(m => new ReplayMessage(m)).ToArray(), removeOriginals);
+        onProgress?.Invoke(messages.Count, messages.Count);
+        var failures = results.Where(o => o.Send != ReplaySend.Acknowledged || o.Removal == ReplayRemoval.Unconfirmed)
+            .Select(o => (o.SequenceNumber, o.RemovalError != null
+                ? $"Send acknowledged; removal not confirmed: {o.RemovalError}"
+                : $"Send {o.Send}: {o.SendError}")).ToArray();
+        return new BulkRequeueResult(results.Count - failures.Length, failures.Length, failures);
+    }
+
+    public async Task<IReadOnlyList<ReplayOutcome>> ReplayAsync(BrokerAddress source,
+        IReadOnlyList<ReplayMessage> messages, bool removeOriginals)
+    {
+        if (messages.Count == 0) return [];
+        IReadOnlyList<ReplayOutcome>? results = null;
+        try
+        {
+            if (removeOriginals && !source.IsDeadLetter)
+                throw new InvalidOperationException("Removal requires a dead-letter source.");
+            await using var lease = await clients.AcquireAsync(source.ConnectionName);
+            var client = lease?.Messaging ?? throw new InvalidOperationException("Connection not found");
+            await using var sender = client.CreateSender(source.TopicName ?? source.EntityPath);
+            results = await MessageReplay.RunAsync(sender, messages, removeOriginals
+                ? ids => RemoveFromDlqAsync(client, source.EntityPath, source.TopicName, ids)
+                : null);
+        }
         catch (Exception ex)
         {
-            onProgress?.Invoke(messages.Count, messages.Count);
-            return new BulkRequeueResult(0, messages.Count, messages.Select(m => (m.SequenceNumber, ex.Message)).ToList());
+            // A close failure after the operation cannot undo the recorded broker acknowledgements.
+            if (results is null)
+                return messages.Select(m => new ReplayOutcome(m.Original.SequenceNumber, SendError: ex.Message)).ToArray();
         }
-        // Both publish and settlement belong to the same resolved connection.
-        await using var lease = acquired;
-        var sendResult = await BatchSendMessagesAsync(lease, topicName ?? entityPath, messages);
-
-        if (!sendResult.Success)
-        {
-            var failures = messages.Select(m => (m.SequenceNumber, sendResult.ErrorMessage ?? "Batch send failed")).ToList();
-            onProgress?.Invoke(messages.Count, messages.Count);
-            return new BulkRequeueResult(0, messages.Count, failures);
-        }
-
-        // All messages sent successfully
-        if (!removeOriginals)
-        {
-            onProgress?.Invoke(messages.Count, messages.Count);
-            return new BulkRequeueResult(messages.Count, 0, []);
-        }
-
-        // Phase 2: Batch complete originals from DLQ (single receiver, find all matches)
-        var sequenceNumbers = messages.Select(m => m.SequenceNumber).ToHashSet();
-        await RemoveFromDlqAsync(lease!.Messaging, entityPath, topicName, sequenceNumbers, onProgress);
-
-        // Complete failures are partial success - messages were sent, just not removed from DLQ
-        onProgress?.Invoke(messages.Count, messages.Count);
-        return new BulkRequeueResult(messages.Count, 0, []);
+        return results;
     }
 
     public async Task<BulkRequeueResult> DeleteMessagesAsync(
@@ -218,72 +215,10 @@ public class MessageRequeueService(ConnectionClients clients) : IMessageRequeueS
         PeekedMessage originalMessage,
         BinaryData? modifiedBody = null)
     {
-        try
-        {
-            await using var lease = await clients.AcquireAsync(connectionName);
-            if (lease is null) return new RequeueResult(false, "Connection not found");
-
-            await using var sender = lease.Messaging.CreateSender(entityName);
-            var message = CreateServiceBusMessage(originalMessage, modifiedBody);
-            await sender.SendMessageAsync(message);
-
-            return new RequeueResult(true, null);
-        }
-        catch (Exception ex)
-        {
-            return new RequeueResult(false, ex.Message);
-        }
-    }
-
-    private static async Task<RequeueResult> BatchSendMessagesAsync(
-        ConnectionClients.Lease? lease,
-        string entityName,
-        IReadOnlyList<PeekedMessage> messages)
-    {
-        try
-        {
-            if (lease is null) return new RequeueResult(false, "Connection not found");
-            await using var sender = lease.Messaging.CreateSender(entityName);
-
-            // Use batching to handle size limits automatically
-            ServiceBusMessageBatch? currentBatch = null;
-
-            foreach (var originalMessage in messages)
-            {
-                var message = CreateServiceBusMessage(originalMessage, null);
-
-                currentBatch ??= await sender.CreateMessageBatchAsync();
-
-                if (!currentBatch.TryAddMessage(message))
-                {
-                    // Current batch is full, send it and start a new one
-                    if (currentBatch.Count > 0)
-                    {
-                        await sender.SendMessagesAsync(currentBatch);
-                    }
-
-                    currentBatch = await sender.CreateMessageBatchAsync();
-
-                    if (!currentBatch.TryAddMessage(message))
-                    {
-                        // Single message is too large for a batch
-                        return new RequeueResult(false, $"Message {originalMessage.SequenceNumber} exceeds maximum batch size");
-                    }
-                }
-            }
-
-            // Send remaining messages
-            if (currentBatch is { Count: > 0 })
-            {
-                await sender.SendMessagesAsync(currentBatch);
-            }
-
-            return new RequeueResult(true, null);
-        }
-        catch (Exception ex)
-        {
-            return new RequeueResult(false, ex.Message);
-        }
+        var outcomes = await ReplayAsync(new(connectionName, entityName, null, false),
+            [new(originalMessage, modifiedBody)], false);
+        var sent = outcomes[0];
+        return new RequeueResult(sent.Send == ReplaySend.Acknowledged, sent.SendError);
     }
 
     private async Task<RequeueResult> CompleteFromDlqAsync(
@@ -304,29 +239,6 @@ public class MessageRequeueService(ConnectionClients clients) : IMessageRequeueS
         {
             return new RequeueResult(false, ex.Message);
         }
-    }
-
-    private static ServiceBusMessage CreateServiceBusMessage(PeekedMessage original, BinaryData? modifiedBody)
-    {
-        var message = new ServiceBusMessage(modifiedBody ?? original.Body)
-        {
-            MessageId = original.MessageId,
-            ContentType = original.ContentType,
-            Subject = original.Subject,
-            CorrelationId = original.CorrelationId,
-            SessionId = original.SessionId,
-            TimeToLive = original.TimeToLive
-        };
-
-        foreach (var prop in original.ApplicationProperties)
-        {
-            message.ApplicationProperties[prop.Key] = prop.Value;
-        }
-
-        // Store original DLQ sequence number for audit trail
-        message.ApplicationProperties["OriginalDlqSequenceNumber"] = original.SequenceNumber;
-
-        return message;
     }
 
 }

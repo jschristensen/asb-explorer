@@ -4,6 +4,9 @@ namespace AsbExplorer.Services;
 
 public interface IMessageRequeueService
 {
+    Task<IReadOnlyList<ReplayOutcome>> ReplayAsync(BrokerAddress source,
+        IReadOnlyList<ReplayMessage> messages, bool removeOriginals);
+
     /// <summary>
     /// Send a message to a queue.
     /// </summary>

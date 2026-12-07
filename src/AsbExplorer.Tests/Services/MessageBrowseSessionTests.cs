@@ -84,6 +84,7 @@ public class MessageBrowseSessionTests
 
     private sealed class Broker : IMessageRequeueService
     {
+        public Task<IReadOnlyList<ReplayOutcome>> ReplayAsync(BrokerAddress source, IReadOnlyList<ReplayMessage> messages, bool removeOriginals) => throw new NotSupportedException();
         public Dictionary<BrokerAddress, List<PeekedMessage>> Rows { get; } = [];
         public Task<BulkRequeueResult> DeleteMessagesAsync(string connectionName, string entityPath, string? topicName,
             IReadOnlyList<PeekedMessage> messages, Action<int, int>? onProgress = null, CancellationToken cancellationToken = default)
