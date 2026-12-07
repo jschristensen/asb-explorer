@@ -5,8 +5,48 @@ using Azure.Messaging.ServiceBus;
 
 namespace AsbExplorer.Tests.Services;
 
-public class DlqDeleteScanTests
+public class DlqDeleteScanTests : IAsyncLifetime
 {
+    private readonly DirectoryInfo _dir = Directory.CreateTempSubdirectory();
+    private ConnectionStore _profiles = null!;
+    private readonly List<ConnectionClients> _pools = [];
+
+    public async Task InitializeAsync()
+    {
+        _profiles = new ConnectionStore(Path.Combine(_dir.FullName, "profiles.json"));
+        await _profiles.LoadAsync();
+        await _profiles.AddAsync(new("test", "first"));
+    }
+
+    public async Task DisposeAsync()
+    {
+        foreach (var pool in _pools) await pool.DisposeAsync();
+        _dir.Delete(true);
+    }
+
+    [Fact]
+    public async Task Rotated_profile_handles_new_recovery_while_original_finishes_lock_cleanup()
+    {
+        var held = new Receiver(2) { Gate = new(TaskCreationOptions.RunContinuationsAsynchronously) };
+        var original = new Client(held);
+        var replacement = new Receiver(1);
+        await using var pool = new ConnectionClients(_profiles,
+            key => key == "first" ? original : new Client(replacement), _ => throw new NotSupportedException());
+        var recovery = new MessageRequeueService(pool);
+        var removing = recovery.CompleteFromQueueDlqAsync("test", "queue", 2);
+        try
+        {
+            await held.Abandoning.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await _profiles.AddAsync(new("test", "second"));
+            Assert.True((await recovery.CompleteFromQueueDlqAsync("test", "queue", 1)).Success);
+            Assert.Equal([1L], replacement.Completions);
+            Assert.False(original.Disposed);
+        }
+        finally { held.Gate.SetResult(); }
+        Assert.True((await removing).Success);
+        Assert.True(original.Disposed);
+    }
+
     [Theory]
     [InlineData(0, "not currently receivable")]
     [InlineData(1001, "scan limit")]
@@ -21,7 +61,7 @@ public class DlqDeleteScanTests
         Assert.Contains(reason, failure.Error, StringComparison.OrdinalIgnoreCase);
         Assert.Equal(Math.Min(available, 1000), receiver.Abandoned);
 
-        var single = await new Service(new Client(new Receiver(available))).CompleteFromQueueDlqAsync("test", "queue", 2000);
+        var single = await Service(new Receiver(available)).CompleteFromQueueDlqAsync("test", "queue", 2000);
         Assert.False(single.Success);
         Assert.Equal(failure.Error, single.ErrorMessage);
     }
@@ -47,7 +87,7 @@ public class DlqDeleteScanTests
     public async Task Single_subscription_scan_finds_selected_message_beyond_500()
     {
         var receiver = new Receiver(700);
-        var result = await new Service(new Client(receiver)).CompleteFromSubscriptionDlqAsync("test", "topic", "sub", 600);
+        var result = await Service(receiver).CompleteFromSubscriptionDlqAsync("test", "topic", "sub", 600);
 
         Assert.True(result.Success);
         Assert.Equal([600L], receiver.Completions);
@@ -68,7 +108,7 @@ public class DlqDeleteScanTests
         Assert.Equal([1L, 2L], receiver.Completions.Order());
         Assert.Equal(2, receiver.Abandoned);
 
-        var single = await new Service(new Client(new Receiver(3) { FailCompletion = 2 }))
+        var single = await Service(new Receiver(3) { FailCompletion = 2 })
             .CompleteFromQueueDlqAsync("test", "queue", 2);
         Assert.Equal(failure.Error, single.ErrorMessage);
     }
@@ -78,7 +118,7 @@ public class DlqDeleteScanTests
     {
         using var cts = new CancellationTokenSource();
         var receiver = new Receiver(2) { AfterReceive = cts.Cancel };
-        var deleting = new Service(new Client(receiver)).DeleteMessagesAsync("test", "queue", null,
+        var deleting = Service(receiver).DeleteMessagesAsync("test", "queue", null,
             [Message(1), Message(3)], cancellationToken: cts.Token);
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => deleting);
@@ -101,7 +141,7 @@ public class DlqDeleteScanTests
     public async Task Delete_finishes_progress_for_the_whole_selection_including_misses()
     {
         var progress = new ConcurrentQueue<(int, int)>();
-        var result = await new Service(new Client(new Receiver(3))).DeleteMessagesAsync("test", "queue", null,
+        var result = await Service(new Receiver(3)).DeleteMessagesAsync("test", "queue", null,
             [Message(1), Message(3), Message(4)], (current, total) => progress.Enqueue((current, total)));
 
         Assert.Equal(2, result.SuccessCount);
@@ -112,16 +152,21 @@ public class DlqDeleteScanTests
     private static PeekedMessage Message(long seq) => new("id", seq, default, null, 0, null, null, null, default, null,
         new Dictionary<string, object>(), BinaryData.FromString("{}"));
 
-    private static Task<BulkRequeueResult> Delete(Receiver receiver, params long[] selected) =>
-        new Service(new Client(receiver)).DeleteMessagesAsync("test", "queue", null, selected.Select(Message).ToArray());
+    private Task<BulkRequeueResult> Delete(Receiver receiver, params long[] selected) =>
+        Service(receiver).DeleteMessagesAsync("test", "queue", null, selected.Select(Message).ToArray());
 
-    private sealed class Service(Client client) : MessageRequeueService(null!)
+    private MessageRequeueService Service(Receiver receiver)
     {
-        protected override Task<ServiceBusClient?> GetOrCreateClientAsync(string connectionName) => Task.FromResult<ServiceBusClient?>(client);
+        var pool = new ConnectionClients(_profiles, _ => new Client(receiver), _ => throw new NotSupportedException());
+        _pools.Add(pool);
+        return new MessageRequeueService(pool);
     }
 
     private sealed class Client(Receiver receiver) : ServiceBusClient
     {
+        public bool Disposed;
+        public override ValueTask DisposeAsync() { Disposed = true; return default; }
+
         public override ServiceBusReceiver CreateReceiver(string topicName, string subscriptionName, ServiceBusReceiverOptions options)
         {
             Assert.Equal(("topic", "sub", SubQueue.DeadLetter), (topicName, subscriptionName, options.SubQueue));

@@ -4,16 +4,8 @@ using AsbExplorer.Models;
 
 namespace AsbExplorer.Services;
 
-public class MessageRequeueService : IMessageRequeueService, IAsyncDisposable
+public class MessageRequeueService(ConnectionClients clients) : IMessageRequeueService
 {
-    private readonly ConnectionStore _connectionStore;
-    private ServiceBusClient? _client;
-    private string? _currentConnectionName;
-
-    public MessageRequeueService(ConnectionStore connectionStore)
-    {
-        _connectionStore = connectionStore;
-    }
 
     public Task<RequeueResult> SendToQueueAsync(
         string connectionName,
@@ -65,7 +57,16 @@ public class MessageRequeueService : IMessageRequeueService, IAsyncDisposable
 
         // Phase 1: Batch send all messages
         onProgress?.Invoke(0, messages.Count);
-        var sendResult = await BatchSendMessagesAsync(connectionName, topicName ?? entityPath, messages);
+        ConnectionClients.Lease? acquired;
+        try { acquired = await clients.AcquireAsync(connectionName); }
+        catch (Exception ex)
+        {
+            onProgress?.Invoke(messages.Count, messages.Count);
+            return new BulkRequeueResult(0, messages.Count, messages.Select(m => (m.SequenceNumber, ex.Message)).ToList());
+        }
+        // Both publish and settlement belong to the same resolved connection.
+        await using var lease = acquired;
+        var sendResult = await BatchSendMessagesAsync(lease, topicName ?? entityPath, messages);
 
         if (!sendResult.Success)
         {
@@ -83,7 +84,7 @@ public class MessageRequeueService : IMessageRequeueService, IAsyncDisposable
 
         // Phase 2: Batch complete originals from DLQ (single receiver, find all matches)
         var sequenceNumbers = messages.Select(m => m.SequenceNumber).ToHashSet();
-        await RemoveFromDlqAsync(connectionName, entityPath, topicName, sequenceNumbers, onProgress);
+        await RemoveFromDlqAsync(lease!.Messaging, entityPath, topicName, sequenceNumbers, onProgress);
 
         // Complete failures are partial success - messages were sent, just not removed from DLQ
         onProgress?.Invoke(messages.Count, messages.Count);
@@ -103,20 +104,20 @@ public class MessageRequeueService : IMessageRequeueService, IAsyncDisposable
 
         var sequenceNumbers = messages.Select(m => m.SequenceNumber).ToHashSet();
 
+        await using var lease = await clients.AcquireAsync(connectionName);
         return await RemoveFromDlqAsync(
-            connectionName, entityPath, topicName, sequenceNumbers,
+            lease?.Messaging, entityPath, topicName, sequenceNumbers,
             onProgress, cancellationToken);
     }
 
-    private async Task<BulkRequeueResult> RemoveFromDlqAsync(
-        string connectionName,
+    private static async Task<BulkRequeueResult> RemoveFromDlqAsync(
+        ServiceBusClient? client,
         string entityPath,
         string? topicName,
         HashSet<long> sequenceNumbers,
         Action<int, int>? onProgress = null,
         CancellationToken cancellationToken = default)
     {
-        var client = await GetOrCreateClientAsync(connectionName);
         if (client is null)
         {
             var connectionFailures = sequenceNumbers.Select(s => (s, "Connection not found")).ToList();
@@ -219,13 +220,10 @@ public class MessageRequeueService : IMessageRequeueService, IAsyncDisposable
     {
         try
         {
-            var client = await GetOrCreateClientAsync(connectionName);
-            if (client is null)
-            {
-                return new RequeueResult(false, "Connection not found");
-            }
+            await using var lease = await clients.AcquireAsync(connectionName);
+            if (lease is null) return new RequeueResult(false, "Connection not found");
 
-            await using var sender = client.CreateSender(entityName);
+            await using var sender = lease.Messaging.CreateSender(entityName);
             var message = CreateServiceBusMessage(originalMessage, modifiedBody);
             await sender.SendMessageAsync(message);
 
@@ -237,20 +235,15 @@ public class MessageRequeueService : IMessageRequeueService, IAsyncDisposable
         }
     }
 
-    private async Task<RequeueResult> BatchSendMessagesAsync(
-        string connectionName,
+    private static async Task<RequeueResult> BatchSendMessagesAsync(
+        ConnectionClients.Lease? lease,
         string entityName,
         IReadOnlyList<PeekedMessage> messages)
     {
         try
         {
-            var client = await GetOrCreateClientAsync(connectionName);
-            if (client is null)
-            {
-                return new RequeueResult(false, "Connection not found");
-            }
-
-            await using var sender = client.CreateSender(entityName);
+            if (lease is null) return new RequeueResult(false, "Connection not found");
+            await using var sender = lease.Messaging.CreateSender(entityName);
 
             // Use batching to handle size limits automatically
             ServiceBusMessageBatch? currentBatch = null;
@@ -301,7 +294,8 @@ public class MessageRequeueService : IMessageRequeueService, IAsyncDisposable
     {
         try
         {
-            var result = await RemoveFromDlqAsync(connectionName, entityPath, topicName, [sequenceNumber]);
+            await using var lease = await clients.AcquireAsync(connectionName);
+            var result = await RemoveFromDlqAsync(lease?.Messaging, entityPath, topicName, [sequenceNumber]);
             return result.SuccessCount == 1
                 ? new RequeueResult(true, null)
                 : new RequeueResult(false, result.Failures.Single().Error);
@@ -335,33 +329,4 @@ public class MessageRequeueService : IMessageRequeueService, IAsyncDisposable
         return message;
     }
 
-    protected virtual async Task<ServiceBusClient?> GetOrCreateClientAsync(string connectionName)
-    {
-        if (_client is null || _currentConnectionName != connectionName)
-        {
-            if (_client is not null)
-            {
-                await _client.DisposeAsync();
-            }
-
-            var connection = _connectionStore.GetByName(connectionName);
-            if (connection is null)
-            {
-                return null;
-            }
-
-            _client = new ServiceBusClient(connection.ConnectionString);
-            _currentConnectionName = connectionName;
-        }
-
-        return _client;
-    }
-
-    public async ValueTask DisposeAsync()
-    {
-        if (_client is not null)
-        {
-            await _client.DisposeAsync();
-        }
-    }
 }
