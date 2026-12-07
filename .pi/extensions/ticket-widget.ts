@@ -2,10 +2,12 @@ import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { truncateToWidth } from '@earendil-works/pi-tui';
+import type { Component } from '@earendil-works/pi-tui';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 
 const key = 'project-ticket-widget';
-type View = { pinned: number | null; collapsed: boolean };
+type View = { pinned: number | null; collapsed: boolean; hidden?: boolean };
 const initial = (): View => ({ pinned: null, collapsed: false });
 
 // A claimed task takes priority over an open task; ties go to the newest ticket.
@@ -47,13 +49,28 @@ export default function register(pi: ExtensionAPI) {
   function render(ctx: ExtensionContext) {
     if (!ctx.hasUI || !path) return;
     let lines: string[] | undefined;
-    try { lines = snapshot(path, view); }
+    try { if (!view.hidden) lines = snapshot(path, view); }
     catch (err) {
       if (String(err).includes('locked')) return; // Retry next refresh.
       lines = ['Ticket widget: cannot read the project-memory database.'];
     }
     const next = JSON.stringify(lines);
-    if (previous !== next) ctx.ui.setWidget(key, lines);
+    if (previous !== next) {
+      if (!lines || ctx.mode === 'rpc') ctx.ui.setWidget(key, lines);
+      else {
+        const rows = lines.length > 10 ? [...lines.slice(0, 10), `… ${lines.length - 10} more`] : lines;
+        ctx.ui.setWidget(key, (): Component => ({
+          render: width => rows.map(row => truncateToWidth(row, width)),
+          invalidate() {},
+          handleMouse(event) {
+            if (event.y !== 0 || event.button !== 'left') return;
+            // Fullscreen Pi synthesizes a click only after a handled press.
+            if (event.type === 'press') return { handled: true };
+            if (event.type === 'click') { toggleTasks(ctx); return { handled: true }; }
+          },
+        }));
+      }
+    }
     previous = next;
   }
   function save(ctx: ExtensionContext, next: View) {
@@ -61,16 +78,18 @@ export default function register(pi: ExtensionAPI) {
     pi.appendEntry(key, view);
     render(ctx);
   }
-  const toggle = (ctx: ExtensionContext) => save(ctx, { ...view, collapsed: !view.collapsed });
-  pi.registerShortcut('ctrl+alt+t', { description: 'Collapse or expand ticket tasks', handler: toggle });
+  const toggleTasks = (ctx: ExtensionContext) => save(ctx, { ...view, collapsed: !view.collapsed });
+  const toggle = (ctx: ExtensionContext) => save(ctx, { ...view, hidden: !view.hidden });
+  pi.registerShortcut('ctrl+alt+t', { description: 'Hide or show the ticket widget', handler: toggle });
   pi.registerCommand('ticket', {
-    description: 'Pin a ticket (/ticket <id>), follow active work (/ticket auto), or collapse/expand (/ticket toggle)',
+    description: 'Pin a ticket (/ticket <id>), follow active work (/ticket auto), hide/show the widget (/ticket toggle), or fold tasks (/ticket tasks)',
     async handler(args, ctx) {
       const arg = args.trim();
       if (arg === 'toggle') return toggle(ctx);
+      if (arg === 'tasks') return toggleTasks(ctx);
       if (arg === 'auto') return save(ctx, { ...view, pinned: null });
       if (!/^\d+$/.test(arg) || !Number.isSafeInteger(Number(arg))) {
-        return ctx.ui.notify('Use /ticket <id>, /ticket auto, or /ticket toggle.', 'info');
+        return ctx.ui.notify('Use /ticket <id>, /ticket auto, /ticket toggle, or /ticket tasks.', 'info');
       }
       const next = { ...view, pinned: Number(arg) };
       try {
