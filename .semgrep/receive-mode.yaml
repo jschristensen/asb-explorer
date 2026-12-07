@@ -1,0 +1,8 @@
+rules:
+  - id: receive-mode
+    languages: [csharp]
+    severity: ERROR
+    message: Receiving deletes the message before processing is confirmed. Use PeekLock and explicit settlement instead.
+    pattern-either:
+      - pattern: global::Azure.Messaging.ServiceBus.ServiceBusReceiveMode.ReceiveAndDelete
+      - pattern: Azure.Messaging.ServiceBus.ServiceBusReceiveMode.ReceiveAndDelete

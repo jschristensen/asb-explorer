@@ -1,0 +1,8 @@
+rules:
+  - id: trim-json
+    languages: [csharp]
+    severity: ERROR
+    message: Pass generated type metadata from AppJsonContext.Default for trim-safe JSON.
+    pattern-either:
+      - pattern: System.Text.Json.JsonSerializer.Serialize($VALUE)
+      - pattern: System.Text.Json.JsonSerializer.Deserialize<$T>($JSON)

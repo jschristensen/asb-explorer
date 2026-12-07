@@ -50,6 +50,12 @@ You can still enter a connection string directly, but it is saved in plaintext. 
 | `Esc` | Back / Close |
 | `Ctrl+Q` | Quit |
 
+## Checking C# changes
+
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/) (for example, `brew install uv` on macOS). Before handing off a C# edit, run `./scripts/check-semgrep.sh` in Bash. The first run downloads the pinned Semgrep Community Edition and Python if needed. No Semgrep account is required.
+
+The command tests the rules in `.semgrep/`, then scans the application C# source. It fails on new **or existing** violations and on scanner errors. Follow the diagnostic at the reported file and line, rerun the check, and run the .NET tests separately.
+
 ## Pi contributor widget
 
 In a trusted Pi session in this repo, `/reload` loads the ticket widget above the editor. It follows tickets with claimed tasks first, then open tasks (newest ticket breaks ties). No unfinished tasks means no automatic widget.
