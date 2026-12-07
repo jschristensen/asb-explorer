@@ -288,6 +288,22 @@ internal class JsonBodyView : View
             ReadOnly = true
         };
 
+        // TextView chases its caret on layout, even when only the sibling list changed.
+        // Keep wheel scrolling independent of the caret; leave actual resizes to TextView.
+        var lastSize = _textView.Viewport.Size;
+        (int Row, int Column) offset = default;
+        _textView.SubviewLayout += (_, _) => offset = (_textView.TopRow, _textView.LeftColumn);
+        _textView.SubviewsLaidOut += (_, _) =>
+        {
+            var size = _textView.Viewport.Size;
+            if (size == lastSize && offset != (_textView.TopRow, _textView.LeftColumn))
+            {
+                _textView.TopRow = offset.Row;
+                _textView.LeftColumn = offset.Column;
+            }
+            lastSize = size;
+        };
+
         // Apply syntax highlighting before each draw
         _textView.DrawingText += (s, e) => ApplyHighlighting();
 
