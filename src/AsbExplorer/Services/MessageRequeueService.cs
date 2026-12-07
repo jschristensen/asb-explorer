@@ -38,7 +38,7 @@ public class MessageRequeueService : IMessageRequeueService, IAsyncDisposable
         string queueName,
         long sequenceNumber)
     {
-        return CompleteFromDlqAsync(connectionName, sequenceNumber, client => client.CreateReceiver(queueName, DlqReceiverOptions));
+        return CompleteFromDlqAsync(connectionName, queueName, null, sequenceNumber);
     }
 
     public Task<RequeueResult> CompleteFromSubscriptionDlqAsync(
@@ -47,7 +47,7 @@ public class MessageRequeueService : IMessageRequeueService, IAsyncDisposable
         string subscriptionName,
         long sequenceNumber)
     {
-        return CompleteFromDlqAsync(connectionName, sequenceNumber, client => client.CreateReceiver(topicName, subscriptionName, DlqReceiverOptions));
+        return CompleteFromDlqAsync(connectionName, subscriptionName, topicName, sequenceNumber);
     }
 
     private const int MaxConcurrency = 10;
@@ -83,7 +83,7 @@ public class MessageRequeueService : IMessageRequeueService, IAsyncDisposable
 
         // Phase 2: Batch complete originals from DLQ (single receiver, find all matches)
         var sequenceNumbers = messages.Select(m => m.SequenceNumber).ToHashSet();
-        await BatchCompleteFromDlqAsync(connectionName, entityPath, topicName, sequenceNumbers, onProgress);
+        await RemoveFromDlqAsync(connectionName, entityPath, topicName, sequenceNumbers, onProgress);
 
         // Complete failures are partial success - messages were sent, just not removed from DLQ
         onProgress?.Invoke(messages.Count, messages.Count);
@@ -103,12 +103,12 @@ public class MessageRequeueService : IMessageRequeueService, IAsyncDisposable
 
         var sequenceNumbers = messages.Select(m => m.SequenceNumber).ToHashSet();
 
-        return await BatchCompleteFromDlqAsync(
+        return await RemoveFromDlqAsync(
             connectionName, entityPath, topicName, sequenceNumbers,
             onProgress, cancellationToken);
     }
 
-    private async Task<BulkRequeueResult> BatchCompleteFromDlqAsync(
+    private async Task<BulkRequeueResult> RemoveFromDlqAsync(
         string connectionName,
         string entityPath,
         string? topicName,
@@ -127,56 +127,53 @@ public class MessageRequeueService : IMessageRequeueService, IAsyncDisposable
             ? client.CreateReceiver(topicName, entityPath, DlqReceiverOptions)
             : client.CreateReceiver(entityPath, DlqReceiverOptions);
 
-        var toComplete = new List<ServiceBusReceivedMessage>();
-        var toAbandon = new List<ServiceBusReceivedMessage>();
-        var foundSequenceNumbers = new HashSet<long>();
+        var selected = new Dictionary<long, ServiceBusReceivedMessage>();
+        var received = new List<ServiceBusReceivedMessage>();
+        var confirmed = new ConcurrentBag<ServiceBusReceivedMessage>();
 
         // Receive all messages and categorize
         const int batchSize = 100;
         const int maxTotal = 1000;
 
         var completed = 0;
-        var successCount = 0;
         var failures = new ConcurrentBag<(long SequenceNumber, string Error)>();
 
         try
         {
-            while (toComplete.Count + toAbandon.Count < maxTotal && foundSequenceNumbers.Count < sequenceNumbers.Count)
+            while (received.Count < maxTotal && selected.Count < sequenceNumbers.Count)
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
-                var batch = await receiver.ReceiveMessagesAsync(Math.Min(batchSize, maxTotal - toComplete.Count - toAbandon.Count), TimeSpan.FromSeconds(2), cancellationToken);
+                var batch = await receiver.ReceiveMessagesAsync(Math.Min(batchSize, maxTotal - received.Count), TimeSpan.FromSeconds(2), cancellationToken);
                 if (batch.Count == 0)
                     break;
 
+                received.AddRange(batch);
                 foreach (var msg in batch)
                 {
                     if (sequenceNumbers.Contains(msg.SequenceNumber))
-                    {
-                        toComplete.Add(msg);
-                        foundSequenceNumbers.Add(msg.SequenceNumber);
-                    }
-                    else
-                    {
-                        toAbandon.Add(msg);
-                    }
+                        selected[msg.SequenceNumber] = msg;
                 }
             }
 
             // Complete matching messages concurrently
             await Parallel.ForEachAsync(
-                toComplete,
+                selected.Values,
                 new ParallelOptions { MaxDegreeOfParallelism = MaxConcurrency, CancellationToken = cancellationToken },
                 async (msg, ct) =>
                 {
                     try
                     {
                         await receiver.CompleteMessageAsync(msg, ct);
-                        Interlocked.Increment(ref successCount);
+                        confirmed.Add(msg);
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        throw;
                     }
                     catch (Exception ex)
                     {
-                        failures.Add((msg.SequenceNumber, ex.Message));
+                        failures.Add((msg.SequenceNumber, $"DLQ completion not confirmed: {ex.Message}"));
                     }
 
                     var current = Interlocked.Increment(ref completed);
@@ -187,7 +184,7 @@ public class MessageRequeueService : IMessageRequeueService, IAsyncDisposable
         {
             // Keep the receiver alive until all release attempts finish, even on cancellation.
             await Parallel.ForEachAsync(
-                toAbandon,
+                received.Except(confirmed),
                 new ParallelOptions { MaxDegreeOfParallelism = MaxConcurrency, CancellationToken = CancellationToken.None },
                 async (msg, _) =>
                 {
@@ -196,16 +193,16 @@ public class MessageRequeueService : IMessageRequeueService, IAsyncDisposable
                 });
         }
 
-        var missReason = toComplete.Count + toAbandon.Count >= maxTotal
+        var missReason = received.Count >= maxTotal
             ? $"DLQ scan limit reached ({maxTotal} messages); selected message was not received."
             : "Message not currently receivable from DLQ; refresh and retry.";
-        foreach (var seq in sequenceNumbers.Except(foundSequenceNumbers))
+        foreach (var seq in sequenceNumbers.Except(selected.Keys))
         {
             failures.Add((seq, missReason));
         }
 
         onProgress?.Invoke(sequenceNumbers.Count, sequenceNumbers.Count);
-        return new BulkRequeueResult(successCount, failures.Count, failures.ToList());
+        return new BulkRequeueResult(confirmed.Count, failures.Count, failures.ToList());
     }
 
     private static ServiceBusReceiverOptions DlqReceiverOptions { get; } = new()
@@ -298,19 +295,16 @@ public class MessageRequeueService : IMessageRequeueService, IAsyncDisposable
 
     private async Task<RequeueResult> CompleteFromDlqAsync(
         string connectionName,
-        long sequenceNumber,
-        Func<ServiceBusClient, ServiceBusReceiver> createReceiver)
+        string entityPath,
+        string? topicName,
+        long sequenceNumber)
     {
         try
         {
-            var client = await GetOrCreateClientAsync(connectionName);
-            if (client is null)
-            {
-                return new RequeueResult(false, "Connection not found");
-            }
-
-            await using var receiver = createReceiver(client);
-            return await CompleteBySequenceNumberAsync(receiver, sequenceNumber);
+            var result = await RemoveFromDlqAsync(connectionName, entityPath, topicName, [sequenceNumber]);
+            return result.SuccessCount == 1
+                ? new RequeueResult(true, null)
+                : new RequeueResult(false, result.Failures.Single().Error);
         }
         catch (Exception ex)
         {
@@ -339,72 +333,6 @@ public class MessageRequeueService : IMessageRequeueService, IAsyncDisposable
         message.ApplicationProperties["OriginalDlqSequenceNumber"] = original.SequenceNumber;
 
         return message;
-    }
-
-    private async Task<RequeueResult> CompleteBySequenceNumberAsync(
-        ServiceBusReceiver receiver,
-        long sequenceNumber)
-    {
-        // DLQ messages are not deferred, so we need to receive and find by sequence number.
-        // Collect messages without abandoning until we find the target to avoid
-        // re-receiving the same messages (abandoned messages go back to front of queue).
-        var receivedMessages = new List<ServiceBusReceivedMessage>();
-        ServiceBusReceivedMessage? targetMessage = null;
-
-        try
-        {
-            const int maxMessages = 500;
-            const int batchSize = 50;
-
-            while (receivedMessages.Count < maxMessages)
-            {
-                var messages = await receiver.ReceiveMessagesAsync(batchSize, TimeSpan.FromSeconds(2));
-
-                if (messages.Count == 0)
-                {
-                    break;
-                }
-
-                foreach (var msg in messages)
-                {
-                    if (msg.SequenceNumber == sequenceNumber)
-                    {
-                        targetMessage = msg;
-                    }
-                    else
-                    {
-                        receivedMessages.Add(msg);
-                    }
-                }
-
-                if (targetMessage is not null)
-                {
-                    break;
-                }
-            }
-
-            if (targetMessage is null)
-            {
-                return new RequeueResult(false, $"Message with sequence number {sequenceNumber} not found in DLQ");
-            }
-
-            await receiver.CompleteMessageAsync(targetMessage);
-            return new RequeueResult(true, null);
-        }
-        finally
-        {
-            foreach (var msg in receivedMessages)
-            {
-                try
-                {
-                    await receiver.AbandonMessageAsync(msg);
-                }
-                catch
-                {
-                    // Ignore abandon failures - lock will expire eventually
-                }
-            }
-        }
     }
 
     protected virtual async Task<ServiceBusClient?> GetOrCreateClientAsync(string connectionName)
