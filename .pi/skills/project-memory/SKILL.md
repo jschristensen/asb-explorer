@@ -38,7 +38,14 @@ INSERT INTO tasks(ticket_id,action,done_when) VALUES (1,'<action>','<acceptance 
 UPDATE tasks SET status='claimed',worker='<worker ID>' WHERE id=2 AND status='open' RETURNING id;
 ```
 
-Before claiming a task, read its parent ticket’s `plan` and verify any prerequisites are done. `open` means unclaimed, not ready. Dispatch only if the claim returned a row. At handoff, verify `done_when` before setting `status='done'`; release unfinished claims back to `open` with `worker=NULL` when no worker owns them.
+For execution and handoff, follow [execute-ticket](../execute-ticket/SKILL.md). Use one of these ownership-checked writes; a returned ID confirms the transition:
+
+```sql
+-- Complete after verification:
+UPDATE tasks SET status='done' WHERE id=2 AND status='claimed' AND worker='<worker ID>' RETURNING id;
+-- Or release unfinished work:
+UPDATE tasks SET status='open',worker=NULL WHERE id=2 AND status='claimed' AND worker='<worker ID>' RETURNING id;
+```
 
 ## Local retention
 
