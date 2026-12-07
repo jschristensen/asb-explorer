@@ -2,25 +2,25 @@ import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { truncateToWidth } from '@earendil-works/pi-tui';
+import { matchesKey, truncateToWidth, wrapTextWithAnsi } from '@earendil-works/pi-tui';
 import type { Component } from '@earendil-works/pi-tui';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 
 const key = 'project-ticket-widget';
-type View = { pinned: number | null; collapsed: boolean; hidden?: boolean };
-const initial = (): View => ({ pinned: null, collapsed: false });
+type View = { pinned: number | null; hidden?: boolean };
+const initial = (): View => ({ pinned: null });
 
 // A claimed task takes priority over an open task; ties go to the newest ticket.
 const query = `WITH active AS (
   SELECT ticket_id FROM tasks WHERE status IN ('claimed','open')
   GROUP BY ticket_id ORDER BY max(status='claimed') DESC, ticket_id DESC LIMIT 1
-) SELECT t.id, t.outcome, a.id AS task, a.action, a.status, a.worker
+) SELECT t.id, t.outcome, t.plan, a.id AS task, a.action, a.status, a.worker
   FROM tickets t LEFT JOIN tasks a ON a.ticket_id=t.id
   WHERE t.id=coalesce(?, (SELECT ticket_id FROM active)) ORDER BY a.id`;
 
 // Outcomes and actions are plain text, never terminal control sequences.
 const label = (v: unknown) => String(v).replace(/[\x00-\x1f\x7f-\x9f\s]+/g, ' ').trim();
-function snapshot(path: string, view: View): string[] | undefined {
+function snapshot(path: string, view: View) {
   if (!existsSync(path)) return;
   const db = new DatabaseSync(path, { readOnly: true });
   try {
@@ -28,12 +28,40 @@ function snapshot(path: string, view: View): string[] | undefined {
     if (!rows.length) return;
     const tasks = rows.filter(r => r.task !== null);
     const done = tasks.filter(r => r.status === 'done').length;
-    const header = `${view.collapsed ? '▸' : '▾'} Ticket #${rows[0].id} · ${label(rows[0].outcome)}  [${done}/${tasks.length} done]  Ctrl+Alt+T`;
-    return [header, ...(view.collapsed ? [] : tasks.map(r => {
+    const title = `Ticket #${rows[0].id} · ${label(rows[0].outcome)}`;
+    const plan = String(rows[0].plan ?? '').replace(/\r\n?/g, '\n').replace(/\t/g, '    ').replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, '');
+    const lines = [`${title}  [${done}/${tasks.length} done]  /ticket plan`, ...tasks.map(r => {
       const marker = r.status === 'done' ? '✓' : r.status === 'claimed' ? '▶' : '○';
       return `  ${marker} #${r.task} ${label(r.action)}${r.status === 'claimed' ? ` (${label(r.worker)})` : ''}`;
-    }))];
+    })];
+    return { title, plan: plan.trim() ? plan : 'No plan saved for this ticket.', lines };
   } finally { db.close(); }
+}
+
+type Ticket = NonNullable<ReturnType<typeof snapshot>>;
+async function showPlan(ctx: ExtensionContext, ticket: Ticket) {
+  if (ctx.mode === 'rpc') return ctx.ui.notify(`${ticket.title}\n\n${ticket.plan}`, 'info');
+  await ctx.ui.custom<void>((tui, _theme, _keys, close) => {
+    let offset = 0, page = 1, last = 0;
+    return {
+      render(width) {
+        const body = wrapTextWithAnsi(ticket.plan, Math.max(1, width));
+        page = Math.max(1, Math.floor(tui.terminal.rows * 0.7) - 2);
+        last = Math.max(0, body.length - page);
+        offset = Math.min(offset, last);
+        return [truncateToWidth(ticket.title, width), ...body.slice(offset, offset + page),
+          truncateToWidth('↑↓ scroll · PgUp/PgDn page · Esc close', width)];
+      },
+      invalidate() {},
+      handleInput(data) {
+        if (matchesKey(data, 'escape') || data === 'q') return close();
+        const delta = matchesKey(data, 'down') ? 1 : matchesKey(data, 'up') ? -1 :
+          matchesKey(data, 'pageDown') ? page : matchesKey(data, 'pageUp') ? -page : 0;
+        offset = Math.max(0, Math.min(last, offset + delta));
+        if (delta) tui.requestRender();
+      },
+    };
+  }, { overlay: true, overlayOptions: { width: '80%' } });
 }
 
 export default function register(pi: ExtensionAPI) {
@@ -49,12 +77,13 @@ export default function register(pi: ExtensionAPI) {
   function render(ctx: ExtensionContext) {
     if (!ctx.hasUI || !path) return;
     let lines: string[] | undefined;
-    try { if (!view.hidden) lines = snapshot(path, view); }
+    let ticket: Ticket | undefined;
+    try { if (!view.hidden) ticket = snapshot(path, view); lines = ticket?.lines; }
     catch (err) {
       if (String(err).includes('locked')) return; // Retry next refresh.
       lines = ['Ticket widget: cannot read the project-memory database.'];
     }
-    const next = JSON.stringify(lines);
+    const next = JSON.stringify(ticket ?? lines);
     if (previous !== next) {
       if (!lines || ctx.mode === 'rpc') ctx.ui.setWidget(key, lines);
       else {
@@ -63,10 +92,10 @@ export default function register(pi: ExtensionAPI) {
           render: width => rows.map(row => truncateToWidth(row, width)),
           invalidate() {},
           handleMouse(event) {
-            if (event.y !== 0 || event.button !== 'left') return;
+            if (!ticket || event.y !== 0 || event.button !== 'left') return;
             // Fullscreen Pi synthesizes a click only after a handled press.
             if (event.type === 'press') return { handled: true };
-            if (event.type === 'click') { toggleTasks(ctx); return { handled: true }; }
+            if (event.type === 'click') { void showPlan(ctx, ticket).catch(() => ctx.ui.notify('Could not open ticket plan.', 'warning')); return { handled: true }; }
           },
         }));
       }
@@ -78,18 +107,21 @@ export default function register(pi: ExtensionAPI) {
     pi.appendEntry(key, view);
     render(ctx);
   }
-  const toggleTasks = (ctx: ExtensionContext) => save(ctx, { ...view, collapsed: !view.collapsed });
   const toggle = (ctx: ExtensionContext) => save(ctx, { ...view, hidden: !view.hidden });
   pi.registerShortcut('ctrl+alt+t', { description: 'Hide or show the ticket widget', handler: toggle });
   pi.registerCommand('ticket', {
-    description: 'Pin a ticket (/ticket <id>), follow active work (/ticket auto), hide/show the widget (/ticket toggle), or fold tasks (/ticket tasks)',
+    description: 'Pin a ticket (/ticket <id>), follow active work (/ticket auto), hide/show the widget (/ticket toggle), or read the plan (/ticket plan)',
     async handler(args, ctx) {
       const arg = args.trim();
       if (arg === 'toggle') return toggle(ctx);
-      if (arg === 'tasks') return toggleTasks(ctx);
+      if (arg === 'plan') {
+        const ticket = path && snapshot(path, view);
+        if (!ticket) return ctx.ui.notify('No active ticket.', 'info');
+        return showPlan(ctx, ticket);
+      }
       if (arg === 'auto') return save(ctx, { ...view, pinned: null });
       if (!/^\d+$/.test(arg) || !Number.isSafeInteger(Number(arg))) {
-        return ctx.ui.notify('Use /ticket <id>, /ticket auto, /ticket toggle, or /ticket tasks.', 'info');
+        return ctx.ui.notify('Use /ticket <id>, /ticket auto, /ticket toggle, or /ticket plan.', 'info');
       }
       const next = { ...view, pinned: Number(arg) };
       try {

@@ -16,13 +16,14 @@ registerHooks({ resolve(specifier, context, next) {
 } });
 const { default: register } = await import('../extensions/ticket-widget.ts');
 
-test('selects active work, toggles tasks, pins per session, and follows completion', t => {
+test('selects active work, opens the plan without folding tasks, pins per session, and follows completion', t => {
   const cwd = mkdtempSync(join(tmpdir(), 'pi-ticket-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   execFileSync('git', ['init', '-q'], { cwd });
   const events = {}, commands = {}, shortcuts = {}, entries = [];
-  let lines, widget;
+  let lines, widget, planView;
   const ctx = { cwd, hasUI: true, sessionManager: { getBranch: () => entries }, ui: {
+    custom(factory) { planView = factory({terminal:{rows:24}, requestRender(){}}, {}, {}, () => {}); },
     setWidget: (_, value) => { widget = typeof value === 'function' ? value() : undefined; lines = widget?.render(100) ?? value; }, notify() {},
   } };
   register({ on: (k,v) => events[k]=v, registerCommand: (k,v) => commands[k]=v,
@@ -33,7 +34,7 @@ test('selects active work, toggles tasks, pins per session, and follows completi
   const db = new DatabaseSync(join(cwd,'.git/project-memory.sqlite3'));
   t.after(() => db.close());
   db.exec(readFileSync(new URL('../skills/project-memory/schema.sql', import.meta.url), 'utf8'));
-  db.exec(`INSERT INTO tickets(id,outcome) VALUES(1,'First'),(2,'Second');
+  db.exec(`INSERT INTO tickets(id,outcome,plan) VALUES(1,'First','Check dependencies\nRun tests'),(2,'Second',NULL);
     INSERT INTO tasks(ticket_id,action,done_when,worker,status) VALUES(1,'Build','works','A','claimed'),(2,'Test','passes',NULL,'open');`);
   events.turn_end({},ctx);
   assert.match(lines[0], /#1.*First/); assert.match(lines[1], /Build/);
@@ -41,12 +42,12 @@ test('selects active work, toggles tasks, pins per session, and follows completi
   events.turn_end({},ctx); assert.equal(lines, undefined);
   commands.ticket.handler('toggle',ctx); assert.equal(lines.length, 2);
   assert.equal(widget.handleMouse({ type:'press', button:'left', y:0 }).handled, true);
-  widget.handleMouse({ type:'click', button:'left', y:0 }); assert.equal(lines.length, 1);
-  commands.ticket.handler('tasks',ctx); assert.equal(lines.length, 2);
-  commands.ticket.handler('tasks',ctx); assert.equal(lines.length, 1);
+  widget.handleMouse({ type:'click', button:'left', y:0 }); assert.equal(lines.length, 2);
+  assert.match(planView.render(60).join('\n'), /Check dependencies\nRun tests/);
   commands.ticket.handler('2',ctx); assert.match(lines[0], /#2.*Second/);
   events.session_shutdown({},ctx); events.session_start({},ctx);
-  assert.equal(lines.length,1); assert.match(lines[0], /#2/);
+  assert.equal(lines.length,2); assert.match(lines[0], /#2/);
+  commands.ticket.handler('plan',ctx); assert.match(planView.render(60).join('\n'), /No plan saved/);
   commands.ticket.handler('auto',ctx); assert.match(lines[0], /#1/);
   db.exec("UPDATE tasks SET status='done' WHERE ticket_id=1");
   events.turn_end({},ctx); assert.match(lines[0], /#2/);
