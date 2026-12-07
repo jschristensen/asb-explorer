@@ -1,3 +1,4 @@
+using AsbExplorer.Helpers;
 using AsbExplorer.Models;
 using AsbExplorer.Services;
 using Azure.Messaging.ServiceBus;
@@ -42,7 +43,34 @@ public class MessageReplayTests
     }
 
     [Fact]
-    public async Task Service_reports_partial_transfer_and_settlement_to_the_caller_at_the_subscription_source()
+    public async Task Single_edited_selection_preserves_id_and_reports_unconfirmed_removal_after_acknowledged_send()
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            var profiles = new ConnectionStore(Path.Combine(directory.FullName, "profiles.json"));
+            await profiles.LoadAsync();
+            await profiles.AddAsync(new("test", "offline"));
+            var sender = new Sender(capacity: 1);
+            var client = new Client(sender);
+            await using var pool = new ConnectionClients(profiles, _ => client, _ => throw new NotSupportedException());
+            IMessageRequeueService service = new MessageRequeueService(pool);
+            var selection = new BrowseSelection(new("test", "sub", "topic", true), [Message(1)]);
+            var result = await selection.ReplayAsync(service, true, BinaryData.FromString("edited"));
+
+            Assert.Equal("topic", client.PublishDestination);
+            Assert.Equal(("topic", "sub", SubQueue.DeadLetter), client.RemovalSource);
+            Assert.Equal([ReplaySend.Acknowledged], result.Select(o => o.Send));
+            Assert.Equal([ReplayRemoval.Unconfirmed], result.Select(o => o.Removal));
+            Assert.Contains("not currently receivable", result[0].RemovalError);
+            Assert.Equal("id-1", sender.Sends[0][0].MessageId);
+            Assert.Equal("edited", sender.Sends[0][0].Body.ToString());
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Fact]
+    public async Task Late_queue_refresh_then_favorite_replay_reports_the_actual_topic_transfer_and_subscription_removal()
     {
         var directory = Directory.CreateTempSubdirectory();
         try
@@ -53,22 +81,51 @@ public class MessageReplayTests
             var sender = new Sender(capacity: 1, failBatch: 2);
             var client = new Client(sender);
             await using var pool = new ConnectionClients(profiles, _ => client, _ => throw new NotSupportedException());
-            IMessageRequeueService service = new MessageRequeueService(pool);
-            var result = await service.ReplayAsync(new("test", "sub", "topic", true),
-                [new(Message(1), BinaryData.FromString("edited")), new(Message(2)), new(Message(3))], true);
+            var peek = new MessagePeekService(pool);
+            var browse = new MessageBrowseSession((a, n) => peek.PeekMessagesAsync(a.ConnectionName, a.EntityPath, a.TopicName, a.IsDeadLetter, n),
+                _ => Task.FromResult(3L));
+            IReadOnlyList<PeekedMessage> visible = [];
+            browse.RowsLoaded += rows => visible = rows;
+            var queue = new BrokerAddress("test", "orders", null, true);
+            await browse.LoadAsync(queue, 3);
+            var oldRows = visible;
+            client.DelayedQueue = new();
+            var refresh = browse.LoadAsync(queue, 3);
+            Assert.False(refresh.IsCompleted);
+            var favorite = new Favorite("test", "orders", TreeNodeType.TopicSubscriptionDeadLetter, "sales").ToTreeNode();
+            await browse.LoadAsync(BrokerAddress.Resolve(favorite), 3);
+            client.DelayedQueue.SetResult(Client.Rows("queue"));
+            await refresh;
+            Assert.Null(browse.Capture(oldRows));
+            Assert.Equal("sales-1", visible[0].MessageId);
+            var selection = Assert.IsType<BrowseSelection>(browse.Capture(visible));
 
-            Assert.Equal("topic", client.PublishDestination);
-            Assert.Equal(("topic", "sub", SubQueue.DeadLetter), client.RemovalSource);
-            Assert.Equal([ReplaySend.Acknowledged, ReplaySend.Unknown, ReplaySend.NotAttempted], result.Select(o => o.Send));
-            Assert.Equal([ReplayRemoval.Unconfirmed, ReplayRemoval.NotAttempted, ReplayRemoval.NotAttempted], result.Select(o => o.Removal));
-            Assert.Contains("not currently receivable", result[0].RemovalError);
-            Assert.Equal("edited", sender.Sends[0][0].Body.ToString());
+            var results = await selection.ReplayAsync(new MessageRequeueService(pool), true);
+            Assert.Equal("sales", client.PublishDestination);
+            Assert.Equal(["sales-1", "sales-2"], sender.Sends.SelectMany(b => b).Select(m => m.MessageId));
+            Assert.Equal(("sales", "orders", SubQueue.DeadLetter), client.RemovalSource);
+            var text = ReplayPresentation.Results(results, true);
+            Assert.Contains("Sends acknowledged: 1 of 3", text);
+            Assert.Contains("Removals confirmed: 0 of 3", text);
+            Assert.Contains("Seq 1: send acknowledged; removal unconfirmed", text);
+            Assert.Contains("Seq 2: send unknown (ack lost); removal not attempted", text);
+            Assert.Contains("Seq 3: send not attempted; removal not attempted", text);
+            Assert.Contains("Investigate before retrying", text);
         }
         finally { directory.Delete(true); }
     }
 
     private sealed class Client(Sender sender) : ServiceBusClient
     {
+        public TaskCompletionSource<IReadOnlyList<ServiceBusReceivedMessage>>? DelayedQueue;
+        public static IReadOnlyList<ServiceBusReceivedMessage> Rows(string prefix) => Enumerable.Range(1, 3)
+            .Select(i => ServiceBusModelFactory.ServiceBusReceivedMessage(messageId: $"{prefix}-{i}", sequenceNumber: i,
+                body: BinaryData.FromString("original"), timeToLive: TimeSpan.FromDays(1))).ToArray();
+        public override ServiceBusReceiver CreateReceiver(string queueName, ServiceBusReceiverOptions options)
+        {
+            Assert.Equal(("orders", SubQueue.DeadLetter), (queueName, options.SubQueue));
+            return new Receiver(DelayedQueue?.Task ?? Task.FromResult(Rows("queue")), () => throw new InvalidOperationException("Queue removal!"));
+        }
         public string? PublishDestination;
         public (string, string, SubQueue) RemovalSource;
         public override ServiceBusSender CreateSender(string queueOrTopicName)
@@ -78,16 +135,23 @@ public class MessageReplayTests
         }
         public override ServiceBusReceiver CreateReceiver(string topicName, string subscriptionName, ServiceBusReceiverOptions options)
         {
-            RemovalSource = (topicName, subscriptionName, options.SubQueue);
-            return new EmptyReceiver();
+            var sourceRows = (topicName, subscriptionName, options.SubQueue) == ("sales", "orders", SubQueue.DeadLetter)
+                ? Rows(topicName) : [];
+            return new Receiver(Task.FromResult(sourceRows), () => RemovalSource = (topicName, subscriptionName, options.SubQueue));
         }
         public override ValueTask DisposeAsync() => default;
     }
 
-    private sealed class EmptyReceiver : ServiceBusReceiver
+    private sealed class Receiver(Task<IReadOnlyList<ServiceBusReceivedMessage>> peek, Action receiving) : ServiceBusReceiver
     {
+        public override Task<IReadOnlyList<ServiceBusReceivedMessage>> PeekMessagesAsync(int maxMessages,
+            long? fromSequenceNumber, CancellationToken cancellationToken) => peek;
         public override Task<IReadOnlyList<ServiceBusReceivedMessage>> ReceiveMessagesAsync(int maxMessages,
-            TimeSpan? maxWaitTime, CancellationToken cancellationToken) => Task.FromResult<IReadOnlyList<ServiceBusReceivedMessage>>([]);
+            TimeSpan? maxWaitTime, CancellationToken cancellationToken)
+        {
+            receiving();
+            return Task.FromResult<IReadOnlyList<ServiceBusReceivedMessage>>([]);
+        }
         public override ValueTask DisposeAsync() => default;
     }
 

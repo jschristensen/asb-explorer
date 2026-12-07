@@ -478,110 +478,34 @@ public class MainWindow : Window
         }
     }
 
-    private async void OnEditMessageRequested(PeekedMessage message)
+    private void OnEditMessageRequested(PeekedMessage message)
     {
-        if (_browse.Capture([message]) is not { } selection)
-        {
-            return;
-        }
-
-        var address = selection.Source;
-        var entityName = address.TopicName ?? address.EntityPath;
+        if (_browse.Capture([message]) is not { } selection) return;
 
         _isModalOpen = true;
-        var isDarkTheme = _settingsStore.Settings.Theme == "dark";
-        var dialog = new EditMessageDialog(message, entityName, _formatter, isDarkTheme);
-        Application.Run(dialog);
+        var source = selection.Source;
+        using var editor = new EditMessageDialog(message, $"{source.ConnectionName} / {source.DisplayName}",
+            _formatter, _settingsStore.Settings.Theme == "dark");
+        Application.Run(editor);
         _isModalOpen = false;
-
-        if (!dialog.Confirmed)
-        {
-            return;
-        }
-
-        try
-        {
-            var modifiedBody = new BinaryData(dialog.EditedBody);
-
-            // Send to original entity
-            RequeueResult sendResult;
-            if (address.TopicName is not null)
-            {
-                sendResult = await _requeueService.SendToTopicAsync(
-                    address.ConnectionName,
-                    address.TopicName,
-                    message,
-                    modifiedBody);
-            }
-            else
-            {
-                sendResult = await _requeueService.SendToQueueAsync(
-                    address.ConnectionName,
-                    address.EntityPath,
-                    message,
-                    modifiedBody);
-            }
-
-            if (!sendResult.Success)
-            {
-                MessageBox.ErrorQuery("Error", $"Failed to send message: {sendResult.ErrorMessage}", "OK");
-                return;
-            }
-
-            // Complete original if Move was selected
-            if (dialog.RemoveOriginal)
-            {
-                RequeueResult completeResult;
-                if (address.TopicName is not null)
-                {
-                    completeResult = await _requeueService.CompleteFromSubscriptionDlqAsync(
-                        address.ConnectionName,
-                        address.TopicName,
-                        address.EntityPath,
-                        message.SequenceNumber);
-                }
-                else
-                {
-                    completeResult = await _requeueService.CompleteFromQueueDlqAsync(
-                        address.ConnectionName,
-                        address.EntityPath,
-                        message.SequenceNumber);
-                }
-
-                if (!completeResult.Success)
-                {
-                    MessageBox.Query("Warning",
-                        $"Message was sent but could not be removed from DLQ: {completeResult.ErrorMessage}",
-                        "OK");
-                }
-            }
-
-            // Refresh message list and tree counts
-            RefreshCurrentNode();
-            _treePanel.RefreshAllCounts();
-        }
-        catch (Exception ex)
-        {
-            MessageBox.ErrorQuery("Error", $"Failed to requeue message: {ex.Message}", "OK");
-        }
+        if (editor.Confirmed) ReviewReplay(selection, new BinaryData(editor.EditedBody));
     }
 
     private void OnRequeueSelectedRequested()
     {
-        var selection = _browse.Capture(_messageList.GetSelectedMessages());
-        if (selection is null) return;
+        if (_browse.Capture(_messageList.GetSelectedMessages()) is { } selection) ReviewReplay(selection);
+    }
 
+    private void ReviewReplay(BrowseSelection selection, BinaryData? editedBody = null)
+    {
+        using var dialog = new RequeueProgressDialog(ReplayPresentation.Confirmation(selection.Source, selection.Messages.Count),
+            remove => selection.ReplayAsync(_requeueService, remove, editedBody));
         _isModalOpen = true;
-        var dialog = new RequeueProgressDialog(
-            selection.Messages.Count,
-            (remove, progress) => selection.RequeueAsync(_requeueService, remove, progress));
-
         Application.Run(dialog);
         _isModalOpen = false;
 
         if (dialog.Confirmed)
         {
-            // Clear selection and refresh
             _messageList.ClearSelection();
             RefreshCurrentNode();
             _treePanel.RefreshAllCounts();

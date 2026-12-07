@@ -11,12 +11,9 @@ public class EditMessageDialog : Dialog
     private readonly TextView? _textEditor;
     private readonly bool _useJsonEditor;
     private readonly Label? _validationLabel;
-    private readonly Button _duplicateButton;
-    private readonly Button _moveButton;
     private string? _validationError;
 
     public bool Confirmed { get; private set; }
-    public bool RemoveOriginal { get; private set; }
     public string EditedBody => _useJsonEditor ? _jsonEditor!.Text : _textEditor!.Text;
 
     public EditMessageDialog(PeekedMessage message, string originalEntityName, MessageFormatter formatter, bool isDarkTheme = true)
@@ -100,14 +97,13 @@ public class EditMessageDialog : Dialog
         }
 
         // Buttons
-        _duplicateButton = new Button
+        var reviewButton = new Button
         {
-            Text = "Duplicate",
-            X = Pos.Center() - 20,
+            Text = "Review replay...",
+            X = Pos.Center() - 13,
             Y = Pos.AnchorEnd(2)
         };
-
-        _duplicateButton.Accepting += (s, e) =>
+        reviewButton.Accepting += (s, e) =>
         {
             if (_useJsonEditor && !ValidateJson())
             {
@@ -115,26 +111,6 @@ public class EditMessageDialog : Dialog
                 return;
             }
             Confirmed = true;
-            RemoveOriginal = false;
-            Application.RequestStop();
-        };
-
-        _moveButton = new Button
-        {
-            Text = "Move",
-            X = Pos.Center() - 5,
-            Y = Pos.AnchorEnd(2)
-        };
-
-        _moveButton.Accepting += (s, e) =>
-        {
-            if (_useJsonEditor && !ValidateJson())
-            {
-                MessageBox.ErrorQuery("Invalid JSON", _validationError ?? "The JSON is invalid.", "OK");
-                return;
-            }
-            Confirmed = true;
-            RemoveOriginal = true;
             Application.RequestStop();
         };
 
@@ -152,7 +128,7 @@ public class EditMessageDialog : Dialog
         };
 
         Add(entityLabel, seqLabel, msgIdLabel, bodyLabel, editorView,
-            _duplicateButton, _moveButton, cancelButton);
+            reviewButton, cancelButton);
 
         if (_validationLabel != null)
         {
