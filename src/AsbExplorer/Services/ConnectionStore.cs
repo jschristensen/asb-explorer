@@ -99,6 +99,7 @@ public class ConnectionStore
     }
 
     public Task AddAsync(ServiceBusConnection connection) => SaveAsync(connection.Name, connection);
+    public Task ReplaceAsync(string originalName, ServiceBusConnection replacement) => SaveAsync(originalName, replacement, requireExisting: true);
     public Task RemoveAsync(string name) => SaveAsync(name, null);
 
     public ServiceBusConnection? GetByName(string name)
@@ -106,17 +107,21 @@ public class ConnectionStore
         return _connections.FirstOrDefault(c => c.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
     }
 
-    private async Task SaveAsync(string name, ServiceBusConnection? replacement)
+    private async Task SaveAsync(string name, ServiceBusConnection? replacement, bool requireExisting = false)
     {
         await _fileGate.WaitAsync().ConfigureAwait(false);
         try
         {
             if (!_canSave) throw new InvalidOperationException($"Load '{_filePath}' successfully before saving profiles.");
             var updated = _connections.Where(c => !c.Name.Equals(name, StringComparison.OrdinalIgnoreCase)).ToList();
+            if (requireExisting && updated.Count == _connections.Count)
+                throw new InvalidOperationException($"Connection profile '{name}' no longer exists.");
             if (replacement is not null)
             {
-                if (string.IsNullOrWhiteSpace(name) || !ServiceBusConnection.IsValidInput(replacement.ProfileInput))
+                if (string.IsNullOrWhiteSpace(replacement.Name) || !ServiceBusConnection.IsValidInput(replacement.ProfileInput))
                     throw new ArgumentException("Enter a profile name and a connection string or valid environment reference.");
+                if (updated.Any(c => c.Name.Equals(replacement.Name, StringComparison.OrdinalIgnoreCase)))
+                    throw new InvalidOperationException($"A connection profile named '{replacement.Name}' already exists.");
                 updated.Add(replacement);
             }
             Directory.CreateDirectory(Path.GetDirectoryName(_filePath)!);

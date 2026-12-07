@@ -32,6 +32,59 @@ public sealed class ConnectionStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task EditOfRemovedProfileDoesNotCreateReplacement()
+    {
+        var store = new ConnectionStore(ProfilePath);
+        await store.LoadAsync();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => store.ReplaceAsync("removed", new("new", "env:NEW")));
+        Assert.Empty(store.Connections);
+        Assert.False(File.Exists(ProfilePath));
+    }
+
+    [Fact]
+    public async Task RenameToExistingNamePreservesBothProfiles()
+    {
+        var store = new ConnectionStore(ProfilePath);
+        await store.LoadAsync();
+        var original = new ServiceBusConnection("prod", "env:PROD");
+        var other = new ServiceBusConnection("test", "env:TEST");
+        await store.AddAsync(original);
+        await store.AddAsync(other);
+        var before = await File.ReadAllBytesAsync(ProfilePath);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => store.ReplaceAsync("prod", new("TEST", "env:NEW")));
+        Assert.Equal([original, other], store.Connections);
+        Assert.Equal(before, await File.ReadAllBytesAsync(ProfilePath));
+    }
+
+    [Fact]
+    public async Task InvalidRenamePreservesOriginalProfileAndFile()
+    {
+        var store = new ConnectionStore(ProfilePath);
+        await store.LoadAsync();
+        var original = new ServiceBusConnection("prod", "env:PROD");
+        await store.AddAsync(original);
+        var before = await File.ReadAllBytesAsync(ProfilePath);
+
+        await Assert.ThrowsAsync<ArgumentException>(() => store.ReplaceAsync("prod", new(" ", "env:NEW")));
+        Assert.Equal(original, Assert.Single(store.Connections));
+        Assert.Equal(before, await File.ReadAllBytesAsync(ProfilePath));
+    }
+
+    [Fact]
+    public async Task RenameReplacesOriginalProfileInMemoryAndOnDisk()
+    {
+        var store = new ConnectionStore(ProfilePath);
+        await store.LoadAsync();
+        await store.AddAsync(new("old", "env:OLD"));
+        var replacement = new ServiceBusConnection("new", "env:NEW");
+        await store.ReplaceAsync("OLD", replacement);
+        Assert.Equal(replacement, Assert.Single(store.Connections));
+        await store.LoadAsync();
+        Assert.Equal(replacement, Assert.Single(store.Connections));
+    }
+
+    [Fact]
     public async Task UnreadablePathIsNotTreatedAsMissing()
     {
         Directory.CreateDirectory(ProfilePath);

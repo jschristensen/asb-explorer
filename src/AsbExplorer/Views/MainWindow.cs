@@ -344,15 +344,8 @@ public class MainWindow : Window
             {
                 try
                 {
-                    // If name changed, remove the old one first
-                    if (dialog.OriginalName is not null &&
-                        !dialog.OriginalName.Equals(dialog.ConnectionName, StringComparison.OrdinalIgnoreCase))
-                    {
-                        await _connectionStore.RemoveAsync(dialog.OriginalName);
-                    }
-
                     var connection = new ServiceBusConnection(dialog.ConnectionName, dialog.ConnectionString);
-                    await _connectionStore.AddAsync(connection);
+                    await _connectionStore.ReplaceAsync(existing.Name, connection);
                     Application.Invoke(() => _treePanel.RefreshConnections());
                 }
                 catch (Exception ex)
