@@ -6,3 +6,5 @@ rules:
     pattern-either:
       - pattern: System.Text.Json.JsonSerializer.Serialize($VALUE)
       - pattern: System.Text.Json.JsonSerializer.Deserialize<$T>($JSON)
+      - pattern: global::System.Text.Json.JsonSerializer.Serialize($VALUE)
+      - pattern: global::System.Text.Json.JsonSerializer.Deserialize<$T>($JSON)

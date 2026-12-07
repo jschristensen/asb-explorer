@@ -17,6 +17,11 @@ class TrimJsonExamples
         // ruleid: trim-json
         System.Text.Json.JsonSerializer.Deserialize<AppSettings>(json);
 
+        // ruleid: trim-json
+        global::System.Text.Json.JsonSerializer.Serialize(settings);
+        // ruleid: trim-json
+        global::System.Text.Json.JsonSerializer.Deserialize<AppSettings>(json);
+
         // ok: trim-json
         JsonSerializer.Serialize(settings, AppJsonContext.Default.AppSettings);
         // ok: trim-json
