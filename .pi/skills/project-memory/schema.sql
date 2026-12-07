@@ -7,7 +7,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS session USING fts5(id UNINDEXED, cwd UNINDEXE
 CREATE TABLE IF NOT EXISTS tickets (id INTEGER PRIMARY KEY, outcome TEXT NOT NULL, plan TEXT);
 CREATE TABLE IF NOT EXISTS tasks (
   id INTEGER PRIMARY KEY, ticket_id INTEGER NOT NULL REFERENCES tickets(id),
-  action TEXT NOT NULL, done_when TEXT NOT NULL, worker TEXT,
+  title TEXT, action TEXT NOT NULL, done_when TEXT NOT NULL, worker TEXT,
   status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open','claimed','done')),
   CHECK(status <> 'claimed' OR worker IS NOT NULL)
 );

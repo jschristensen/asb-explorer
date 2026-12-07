@@ -47,6 +47,8 @@ test('selects active work, opens the plan without folding tasks, pins per sessio
     INSERT INTO tasks(ticket_id,action,done_when,worker,status) VALUES(1,'Build','works','A','claimed'),(2,'Test','passes',NULL,'open');`);
   events.turn_end({},ctx);
   assert.match(lines[0], /#1.*First/); assert.match(lines[1], /Build/);
+  db.exec("UPDATE tasks SET title='Compile app' WHERE ticket_id=1");
+  events.turn_end({},ctx); assert.equal(lines[1], '  ▶ #1 Compile app (A)');
   shortcuts['ctrl+alt+t'].handler(ctx); assert.equal(lines, undefined);
   events.turn_end({},ctx); assert.equal(lines, undefined);
   commands.ticket.handler('toggle',ctx); assert.equal(lines.length, 2);

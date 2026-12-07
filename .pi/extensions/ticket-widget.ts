@@ -15,7 +15,7 @@ const initial = (): View => ({ pinned: null });
 const query = `WITH active AS (
   SELECT ticket_id FROM tasks WHERE status IN ('claimed','open')
   GROUP BY ticket_id ORDER BY max(status='claimed') DESC, ticket_id DESC LIMIT 1
-) SELECT t.id, t.outcome, t.plan, a.id AS task, a.action, a.status, a.worker
+) SELECT t.id AS ticket, t.outcome, t.plan, a.*
   FROM tickets t LEFT JOIN tasks a ON a.ticket_id=t.id
   WHERE t.id=coalesce(?, (SELECT ticket_id FROM active)) ORDER BY a.id`;
 
@@ -27,13 +27,13 @@ function snapshot(path: string, view: View) {
   try {
     const rows = db.prepare(query).all(view.pinned);
     if (!rows.length) return;
-    const tasks = rows.filter(r => r.task !== null);
+    const tasks = rows.filter(r => r.id !== null);
     const done = tasks.filter(r => r.status === 'done').length;
-    const title = `Ticket #${rows[0].id} · ${label(rows[0].outcome)}`;
+    const title = `Ticket #${rows[0].ticket} · ${label(rows[0].outcome)}`;
     const plan = String(rows[0].plan ?? '').replace(/\r\n?/g, '\n').replace(/\t/g, '    ').replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, '');
     const lines = [`${title}  [${done}/${tasks.length} done]  /ticket plan`, ...tasks.map(r => {
       const marker = r.status === 'done' ? '✓' : r.status === 'claimed' ? '▶' : '○';
-      return `  ${marker} #${r.task} ${label(r.action)}${r.status === 'claimed' ? ` (${label(r.worker)})` : ''}`;
+      return `  ${marker} #${r.id} ${label(r.title ?? '') || label(r.action)}${r.status === 'claimed' ? ` (${label(r.worker)})` : ''}`;
     })];
     return { title, plan: plan.trim() ? plan : 'No plan saved for this ticket.', lines };
   } finally { db.close(); }

@@ -30,11 +30,11 @@ INSERT INTO memories(fact,source) VALUES ('<decision and reason>','<evidence>');
 
 ## Coordinate work
 
-For delegated or multi-session work, create a ticket describing the outcome. Give each task one action and one verifiable completion condition. Use `sqlite3 -bail -cmd '.timeout 10000' -cmd 'PRAGMA foreign_keys=ON' "$DB"` for writes. Substitute actual values below.
+For delegated or multi-session work, create a ticket describing the outcome. Give each task a short human-readable title for the widget, one action and one verifiable completion condition. Use `sqlite3 -bail -cmd '.timeout 10000' -cmd 'PRAGMA foreign_keys=ON' "$DB"` for writes. Substitute actual values below.
 
 ```sql
 INSERT INTO tickets(outcome) VALUES ('<outcome>') RETURNING id;
-INSERT INTO tasks(ticket_id,action,done_when) VALUES (1,'<action>','<acceptance check>') RETURNING id;
+INSERT INTO tasks(ticket_id,title,action,done_when) VALUES (1,'<short title>','<action>','<acceptance check>') RETURNING id;
 UPDATE tasks SET status='claimed',worker='<worker ID>' WHERE id=2 AND status='open' RETURNING id;
 ```
 
