@@ -12,7 +12,7 @@ public class MainWindow : Window
     private readonly TreePanel _treePanel;
     private readonly MessageListView _messageList;
     private readonly MessageDetailView _messageDetail;
-    private readonly MessagePeekService _peekService;
+    private readonly MessageBrowseSession _browse;
     private readonly IMessageRequeueService _requeueService;
     private readonly ServiceBusConnectionService _connectionService;
     private readonly MessageFormatter _formatter;
@@ -33,11 +33,9 @@ public class MainWindow : Window
     private int _treeCountdown;
     private int _messageListCountdown;
     private bool _isTreeRefreshing;
-    private bool _isMessageListRefreshing;
     private bool _isModalOpen;
 
     private TreeNodeModel? _currentNode;
-    private BrokerAddress? _currentAddress;
     private int _currentMessageLimit = 100;
 
     private object? _pendingDetailUpdate;
@@ -56,7 +54,9 @@ public class MainWindow : Window
         MessageExportService exportService)
     {
         Title = $"Azure Service Bus Explorer ({Application.QuitKey} to quit)";
-        _peekService = peekService;
+        _browse = new((address, limit) => Task.Run(() => peekService.PeekMessagesAsync(
+            address.ConnectionName, address.EntityPath, address.TopicName, address.IsDeadLetter, limit)),
+            GetTotalMessageCountAsync);
         _requeueService = requeueService;
         _connectionService = connectionService;
         _formatter = formatter;
@@ -129,6 +129,8 @@ public class MainWindow : Window
         _statusBar.Add(_refreshingLabel);
 
         // Wire up events
+        _browse.RowsLoaded += _messageList.SetMessages;
+        _browse.CountChanged += _messageList.SetTotalMessageCount;
         _treePanel.NodeSelected += OnNodeSelected;
         _treePanel.AddConnectionClicked += ShowAddConnectionDialog;
         _treePanel.EditConnectionClicked += ShowEditConnectionDialog;
@@ -427,39 +429,18 @@ public class MainWindow : Window
         }
     }
 
-    private async void OnNodeSelected(TreeNodeModel node)
+    private async void OnNodeSelected(TreeNodeModel? node)
     {
         _currentNode = node;
-
-        var address = _currentAddress = BrokerAddress.Resolve(node);
-        if (address is null)
-        {
-            _messageList.IsDeadLetterMode = false;
-            _messageList.SetEntity(null, null, null);
-            _messageList.Clear();
-            _messageDetail.Clear();
-            return;
-        }
-
+        var address = node is null ? null : BrokerAddress.Resolve(node);
+        _pendingMessage = null;
+        _messageDetail.Clear();
+        _messageList.Clear();
+        _messageList.IsDeadLetterMode = address?.IsDeadLetter == true;
+        _messageList.SetEntity(address?.ConnectionName, address?.ColumnSettingsPath, address?.DisplayName);
         try
         {
-            _messageList.IsDeadLetterMode = address.IsDeadLetter;
-            _messageList.SetEntity(address.ConnectionName, address.ColumnSettingsPath, address.DisplayName);
-
-            var messagesTask = Task.Run(() => _peekService.PeekMessagesAsync(
-                address.ConnectionName,
-                address.EntityPath,
-                address.TopicName,
-                address.IsDeadLetter,
-                _currentMessageLimit
-            ));
-
-            var totalCountTask = GetTotalMessageCountAsync(address);
-
-            await Task.WhenAll(messagesTask, totalCountTask);
-
-            _messageList.SetTotalMessageCount(totalCountTask.Result);
-            _messageList.SetMessages(messagesTask.Result);
+            await _browse.LoadAsync(address, _currentMessageLimit);
         }
         catch (Exception ex)
         {
@@ -499,11 +480,12 @@ public class MainWindow : Window
 
     private async void OnEditMessageRequested(PeekedMessage message)
     {
-        if (_currentAddress is not { IsDeadLetter: true } address)
+        if (_browse.Capture([message]) is not { } selection)
         {
             return;
         }
 
+        var address = selection.Source;
         var entityName = address.TopicName ?? address.EntityPath;
 
         _isModalOpen = true;
@@ -586,30 +568,13 @@ public class MainWindow : Window
 
     private void OnRequeueSelectedRequested()
     {
-        if (_currentAddress is not { IsDeadLetter: true } address)
-        {
-            return;
-        }
-
-        var selectedMessages = _messageList.GetSelectedMessages();
-        if (selectedMessages.Count == 0)
-        {
-            return;
-        }
+        var selection = _browse.Capture(_messageList.GetSelectedMessages());
+        if (selection is null) return;
 
         _isModalOpen = true;
         var dialog = new RequeueProgressDialog(
-            selectedMessages.Count,
-            async (removeOriginals, onProgress) =>
-            {
-                return await _requeueService.RequeueMessagesAsync(
-                    address.ConnectionName,
-                    address.EntityPath,
-                    address.TopicName,
-                    selectedMessages,
-                    removeOriginals,
-                    onProgress);
-            });
+            selection.Messages.Count,
+            (remove, progress) => selection.RequeueAsync(_requeueService, remove, progress));
 
         Application.Run(dialog);
         _isModalOpen = false;
@@ -625,29 +590,13 @@ public class MainWindow : Window
 
     private void OnDeleteSelectedRequested()
     {
-        if (_currentAddress is not { IsDeadLetter: true } address)
-        {
-            return;
-        }
-
-        var selectedMessages = _messageList.GetSelectedMessages();
-        if (selectedMessages.Count == 0)
-        {
-            return;
-        }
+        var selection = _browse.Capture(_messageList.GetSelectedMessages());
+        if (selection is null) return;
 
         _isModalOpen = true;
         var dialog = new DeleteProgressDialog(
-            selectedMessages.Count,
-            async (removeOriginals, onProgress) =>
-            {
-                return await _requeueService.DeleteMessagesAsync(
-                    address.ConnectionName,
-                    address.EntityPath,
-                    address.TopicName,
-                    selectedMessages,
-                    onProgress);
-            });
+            selection.Messages.Count,
+            (_, progress) => selection.DeleteAsync(_requeueService, progress));
 
         Application.Run(dialog);
         _isModalOpen = false;
@@ -828,23 +777,16 @@ public class MainWindow : Window
         return sanitized.ToLowerInvariant();
     }
 
-    private async Task<long?> GetTotalMessageCountAsync(BrokerAddress address)
+    private Task<long> GetTotalMessageCountAsync(BrokerAddress address)
     {
-        try
+        var (connection, entity, topic, deadLetter) = address;
+        return (topic, deadLetter) switch
         {
-            var (connection, entity, topic, deadLetter) = address;
-            return (topic, deadLetter) switch
-            {
-                (null, false) => await _connectionService.GetQueueMessageCountAsync(connection, entity),
-                (null, true) => await _connectionService.GetQueueDlqMessageCountAsync(connection, entity),
-                (_, false) => await _connectionService.GetSubscriptionMessageCountAsync(connection, topic, entity),
-                (_, true) => await _connectionService.GetSubscriptionDlqMessageCountAsync(connection, topic, entity)
-            };
-        }
-        catch
-        {
-            return null;
-        }
+            (null, false) => _connectionService.GetQueueMessageCountAsync(connection, entity),
+            (null, true) => _connectionService.GetQueueDlqMessageCountAsync(connection, entity),
+            (_, false) => _connectionService.GetSubscriptionMessageCountAsync(connection, topic, entity),
+            (_, true) => _connectionService.GetSubscriptionDlqMessageCountAsync(connection, topic, entity)
+        };
     }
 
     private void HandleRefreshKey()
@@ -928,15 +870,11 @@ public class MainWindow : Window
         _messageListRefreshTimer.Elapsed += (s, e) =>
         {
             _messageListCountdown = interval;
-            if (AutoRefreshStateHelper.ShouldRefreshMessageList(_currentNode, _isMessageListRefreshing, _isModalOpen))
+            Application.Invoke(() =>
             {
-                _isMessageListRefreshing = true;
-                Application.Invoke(() =>
-                {
+                if (AutoRefreshStateHelper.ShouldRefreshMessageList(_currentNode, _browse.IsLoading, _isModalOpen))
                     RefreshCurrentNode();
-                    _isMessageListRefreshing = false;
-                });
-            }
+            });
         };
         _messageListRefreshTimer.Start();
         StartCountdownDisplayTimer();

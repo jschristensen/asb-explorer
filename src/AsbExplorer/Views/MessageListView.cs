@@ -428,6 +428,7 @@ public class MessageListView : FrameView
     public void SetTotalMessageCount(long? total)
     {
         _totalMessageCount = total;
+        UpdateMessageCountLabel();
     }
 
     private void UpdateMessageCountLabel()
@@ -890,6 +891,7 @@ public class MessageListView : FrameView
 
     public void Clear()
     {
+        _allMessages = [];
         _messages = [];
         _selectedSequenceNumbers.Clear();
         _dataTable.Rows.Clear();

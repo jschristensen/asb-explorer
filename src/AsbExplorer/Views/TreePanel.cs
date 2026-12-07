@@ -22,7 +22,7 @@ public class TreePanel : FrameView
     // Track nodes currently being loaded
     private readonly ConcurrentDictionary<string, bool> _loadingNodes = new();
 
-    public event Action<TreeNodeModel>? NodeSelected;
+    public event Action<TreeNodeModel?>? NodeSelected;
     public event Action? AddConnectionClicked;
     public event Action<string>? EditConnectionClicked;
     public event Action<string>? DeleteConnectionClicked;
@@ -98,10 +98,7 @@ public class TreePanel : FrameView
 
         _treeView.SelectionChanged += (s, e) =>
         {
-            if (e.NewValue is not null)
-            {
-                NodeSelected?.Invoke(e.NewValue);
-            }
+            NodeSelected?.Invoke(e.NewValue);
         };
 
         // Handle right-click for context menu on connection and favorite nodes
@@ -358,6 +355,7 @@ public class TreePanel : FrameView
 
     public void LoadRootNodes()
     {
+        NodeSelected?.Invoke(null);
         _treeView.ClearObjects();
         _childrenCache.Clear();
 
@@ -633,15 +631,7 @@ public class TreePanel : FrameView
 
     private IEnumerable<TreeNodeModel> GetFavoriteNodes()
     {
-        return _favoritesStore.Favorites.Select(f => new TreeNodeModel(
-            Id: $"fav:{f.ConnectionName}/{f.EntityPath}" + (f.IsDlq ? ":dlq" : ""),
-            DisplayName: f.DisplayName,
-            NodeType: TreeNodeType.Favorite,
-            ConnectionName: f.ConnectionName,
-            EntityPath: f.EntityPath,
-            ParentEntityPath: f.ParentEntityPath,
-            SourceEntityType: f.EntityType
-        ));
+        return _favoritesStore.Favorites.Select(f => f.ToTreeNode());
     }
 
     private async Task LoadFavoriteCountsAsync(List<TreeNodeModel> favorites)
