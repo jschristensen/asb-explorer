@@ -37,6 +37,7 @@ public class MainWindow : Window
     private bool _isModalOpen;
 
     private TreeNodeModel? _currentNode;
+    private BrokerAddress? _currentAddress;
     private int _currentMessageLimit = 100;
 
     private object? _pendingDetailUpdate;
@@ -331,7 +332,7 @@ public class MainWindow : Window
         }
 
         _isModalOpen = true;
-        var dialog = new AddConnectionDialog(existing.Name, existing.ConnectionString);
+        var dialog = new AddConnectionDialog(existing.Name, existing.ProfileInput);
         Application.Run(dialog);
         _isModalOpen = false;
 
@@ -430,8 +431,10 @@ public class MainWindow : Window
     {
         _currentNode = node;
 
-        if (!node.CanPeekMessages || node.ConnectionName is null)
+        var address = _currentAddress = BrokerAddress.Resolve(node);
+        if (address is null)
         {
+            _messageList.IsDeadLetterMode = false;
             _messageList.SetEntity(null, null, null);
             _messageList.Clear();
             _messageDetail.Clear();
@@ -440,54 +443,18 @@ public class MainWindow : Window
 
         try
         {
-            // For favorites, use SourceEntityType to determine actual entity type
-            var effectiveType = node.NodeType == TreeNodeType.Favorite
-                ? node.SourceEntityType ?? node.NodeType
-                : node.NodeType;
-
-            var isDeadLetter = effectiveType is
-                TreeNodeType.QueueDeadLetter or
-                TreeNodeType.TopicSubscriptionDeadLetter;
-
-            _messageList.IsDeadLetterMode = isDeadLetter;
-
-            // Build entity display name and settings path
-            var entityDisplayName = effectiveType switch
-            {
-                TreeNodeType.TopicSubscription or TreeNodeType.TopicSubscriptionDeadLetter
-                    => $"{node.ParentEntityPath}/{node.EntityPath}",
-                _ => node.EntityPath
-            };
-
-            // Build entity path for column settings (consistent across DLQ/non-DLQ)
-            var entitySettingsPath = effectiveType switch
-            {
-                TreeNodeType.TopicSubscription or TreeNodeType.TopicSubscriptionDeadLetter
-                    => $"{node.ParentEntityPath}/subscriptions/{node.EntityPath}",
-                _ => node.EntityPath
-            };
-
-            if (isDeadLetter && entityDisplayName is not null)
-            {
-                entityDisplayName += " (DLQ)";
-            }
-            _messageList.SetEntity(node.ConnectionName, entitySettingsPath, entityDisplayName);
-
-            var topicName = effectiveType is
-                TreeNodeType.TopicSubscription or
-                TreeNodeType.TopicSubscriptionDeadLetter
-                ? node.ParentEntityPath
-                : null;
+            _messageList.IsDeadLetterMode = address.IsDeadLetter;
+            _messageList.SetEntity(address.ConnectionName, address.ColumnSettingsPath, address.DisplayName);
 
             var messagesTask = Task.Run(() => _peekService.PeekMessagesAsync(
-                node.ConnectionName,
-                node.EntityPath!,
-                topicName,
-                isDeadLetter,
+                address.ConnectionName,
+                address.EntityPath,
+                address.TopicName,
+                address.IsDeadLetter,
                 _currentMessageLimit
             ));
 
-            var totalCountTask = GetTotalMessageCountAsync(node, effectiveType, topicName, isDeadLetter);
+            var totalCountTask = GetTotalMessageCountAsync(address);
 
             await Task.WhenAll(messagesTask, totalCountTask);
 
@@ -532,17 +499,16 @@ public class MainWindow : Window
 
     private async void OnEditMessageRequested(PeekedMessage message)
     {
-        if (_currentNode is null || _currentNode.ConnectionName is null)
+        if (_currentAddress is not { IsDeadLetter: true } address)
         {
             return;
         }
 
-        var isSubscription = _currentNode.NodeType == TreeNodeType.TopicSubscriptionDeadLetter;
-        var entityName = isSubscription ? _currentNode.ParentEntityPath : _currentNode.EntityPath;
+        var entityName = address.TopicName ?? address.EntityPath;
 
         _isModalOpen = true;
         var isDarkTheme = _settingsStore.Settings.Theme == "dark";
-        var dialog = new EditMessageDialog(message, entityName ?? "unknown", _formatter, isDarkTheme);
+        var dialog = new EditMessageDialog(message, entityName, _formatter, isDarkTheme);
         Application.Run(dialog);
         _isModalOpen = false;
 
@@ -557,26 +523,21 @@ public class MainWindow : Window
 
             // Send to original entity
             RequeueResult sendResult;
-            if (isSubscription && _currentNode.ParentEntityPath is not null)
+            if (address.TopicName is not null)
             {
                 sendResult = await _requeueService.SendToTopicAsync(
-                    _currentNode.ConnectionName,
-                    _currentNode.ParentEntityPath,
-                    message,
-                    modifiedBody);
-            }
-            else if (_currentNode.EntityPath is not null)
-            {
-                sendResult = await _requeueService.SendToQueueAsync(
-                    _currentNode.ConnectionName,
-                    _currentNode.EntityPath,
+                    address.ConnectionName,
+                    address.TopicName,
                     message,
                     modifiedBody);
             }
             else
             {
-                MessageBox.ErrorQuery("Error", "Could not determine destination entity", "OK");
-                return;
+                sendResult = await _requeueService.SendToQueueAsync(
+                    address.ConnectionName,
+                    address.EntityPath,
+                    message,
+                    modifiedBody);
             }
 
             if (!sendResult.Success)
@@ -589,19 +550,19 @@ public class MainWindow : Window
             if (dialog.RemoveOriginal)
             {
                 RequeueResult completeResult;
-                if (isSubscription && _currentNode.ParentEntityPath is not null)
+                if (address.TopicName is not null)
                 {
                     completeResult = await _requeueService.CompleteFromSubscriptionDlqAsync(
-                        _currentNode.ConnectionName,
-                        _currentNode.ParentEntityPath,
-                        _currentNode.EntityPath!,
+                        address.ConnectionName,
+                        address.TopicName,
+                        address.EntityPath,
                         message.SequenceNumber);
                 }
                 else
                 {
                     completeResult = await _requeueService.CompleteFromQueueDlqAsync(
-                        _currentNode.ConnectionName,
-                        _currentNode.EntityPath!,
+                        address.ConnectionName,
+                        address.EntityPath,
                         message.SequenceNumber);
                 }
 
@@ -625,7 +586,7 @@ public class MainWindow : Window
 
     private void OnRequeueSelectedRequested()
     {
-        if (_currentNode is null || _currentNode.ConnectionName is null)
+        if (_currentAddress is not { IsDeadLetter: true } address)
         {
             return;
         }
@@ -636,20 +597,15 @@ public class MainWindow : Window
             return;
         }
 
-        var isSubscription = _currentNode.NodeType == TreeNodeType.TopicSubscriptionDeadLetter;
-        var topicName = isSubscription ? _currentNode.ParentEntityPath : null;
-        var connectionName = _currentNode.ConnectionName;
-        var entityPath = _currentNode.EntityPath!;
-
         _isModalOpen = true;
         var dialog = new RequeueProgressDialog(
             selectedMessages.Count,
             async (removeOriginals, onProgress) =>
             {
                 return await _requeueService.RequeueMessagesAsync(
-                    connectionName,
-                    entityPath,
-                    topicName,
+                    address.ConnectionName,
+                    address.EntityPath,
+                    address.TopicName,
                     selectedMessages,
                     removeOriginals,
                     onProgress);
@@ -669,7 +625,7 @@ public class MainWindow : Window
 
     private void OnDeleteSelectedRequested()
     {
-        if (_currentNode is null || _currentNode.ConnectionName is null)
+        if (_currentAddress is not { IsDeadLetter: true } address)
         {
             return;
         }
@@ -680,20 +636,15 @@ public class MainWindow : Window
             return;
         }
 
-        var isSubscription = _currentNode.NodeType == TreeNodeType.TopicSubscriptionDeadLetter;
-        var topicName = isSubscription ? _currentNode.ParentEntityPath : null;
-        var connectionName = _currentNode.ConnectionName;
-        var entityPath = _currentNode.EntityPath!;
-
         _isModalOpen = true;
         var dialog = new DeleteProgressDialog(
             selectedMessages.Count,
             async (removeOriginals, onProgress) =>
             {
                 return await _requeueService.DeleteMessagesAsync(
-                    connectionName,
-                    entityPath,
-                    topicName,
+                    address.ConnectionName,
+                    address.EntityPath,
+                    address.TopicName,
                     selectedMessages,
                     onProgress);
             });
@@ -877,21 +828,17 @@ public class MainWindow : Window
         return sanitized.ToLowerInvariant();
     }
 
-    private async Task<long?> GetTotalMessageCountAsync(TreeNodeModel node, TreeNodeType effectiveType, string? topicName, bool isDeadLetter)
+    private async Task<long?> GetTotalMessageCountAsync(BrokerAddress address)
     {
         try
         {
-            return effectiveType switch
+            var (connection, entity, topic, deadLetter) = address;
+            return (topic, deadLetter) switch
             {
-                TreeNodeType.Queue when !isDeadLetter =>
-                    await _connectionService.GetQueueMessageCountAsync(node.ConnectionName!, node.EntityPath!),
-                TreeNodeType.Queue or TreeNodeType.QueueDeadLetter when isDeadLetter =>
-                    await _connectionService.GetQueueDlqMessageCountAsync(node.ConnectionName!, node.EntityPath!),
-                TreeNodeType.TopicSubscription when !isDeadLetter =>
-                    await _connectionService.GetSubscriptionMessageCountAsync(node.ConnectionName!, topicName!, node.EntityPath!),
-                TreeNodeType.TopicSubscription or TreeNodeType.TopicSubscriptionDeadLetter when isDeadLetter =>
-                    await _connectionService.GetSubscriptionDlqMessageCountAsync(node.ConnectionName!, topicName!, node.EntityPath!),
-                _ => null
+                (null, false) => await _connectionService.GetQueueMessageCountAsync(connection, entity),
+                (null, true) => await _connectionService.GetQueueDlqMessageCountAsync(connection, entity),
+                (_, false) => await _connectionService.GetSubscriptionMessageCountAsync(connection, topic, entity),
+                (_, true) => await _connectionService.GetSubscriptionDlqMessageCountAsync(connection, topic, entity)
             };
         }
         catch
