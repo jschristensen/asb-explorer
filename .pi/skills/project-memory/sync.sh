@@ -6,6 +6,13 @@ skill=$(cd "$(dirname "$0")" && pwd)
 common=$(git rev-parse --path-format=absolute --git-common-dir)
 db=$common/project-memory.sqlite3
 sqlite3 -bail -cmd '.timeout 10000' "$db" < "$skill/schema.sql"
+# Existing clones predate tickets.plan. Two worktrees can race on first sync.
+has_plan() {
+  sqlite3 -bail -cmd '.timeout 10000' "$db" "SELECT count(*) FROM pragma_table_info('tickets') WHERE name='plan';"
+}
+if [[ $(has_plan) == 0 ]]; then
+  sqlite3 -bail -cmd '.timeout 10000' "$db" 'ALTER TABLE tickets ADD COLUMN plan TEXT;' || [[ $(has_plan) == 1 ]]
+fi
 root=$(git rev-parse --show-toplevel)
 history=${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/sessions
 shopt -s nullglob

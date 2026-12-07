@@ -38,7 +38,7 @@ INSERT INTO tasks(ticket_id,action,done_when) VALUES (1,'<action>','<acceptance 
 UPDATE tasks SET status='claimed',worker='<worker ID>' WHERE id=2 AND status='open' RETURNING id;
 ```
 
-Dispatch only if the claim returned a row. At handoff, verify `done_when` before setting `status='done'`; release unfinished claims back to `open` with `worker=NULL` when no worker owns them.
+Before claiming a task, read its parent ticket’s `plan` and verify any prerequisites are done. `open` means unclaimed, not ready. Dispatch only if the claim returned a row. At handoff, verify `done_when` before setting `status='done'`; release unfinished claims back to `open` with `worker=NULL` when no worker owns them.
 
 ## Local retention
 

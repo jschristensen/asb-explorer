@@ -4,7 +4,7 @@ CREATE TABLE IF NOT EXISTS memories (
 );
 -- FTS5 stores the transcript itself; no second copy or index triggers.
 CREATE VIRTUAL TABLE IF NOT EXISTS session USING fts5(id UNINDEXED, cwd UNINDEXED, transcript);
-CREATE TABLE IF NOT EXISTS tickets (id INTEGER PRIMARY KEY, outcome TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS tickets (id INTEGER PRIMARY KEY, outcome TEXT NOT NULL, plan TEXT);
 CREATE TABLE IF NOT EXISTS tasks (
   id INTEGER PRIMARY KEY, ticket_id INTEGER NOT NULL REFERENCES tickets(id),
   action TEXT NOT NULL, done_when TEXT NOT NULL, worker TEXT,
