@@ -621,10 +621,8 @@ public class MainWindow : Window
 
     private async void OnExportRequested()
     {
-        var allMessages = _messageList.GetAllMessages();
-        var selectedMessages = _messageList.GetSelectedMessages();
-
-        if (allMessages.Count == 0)
+        var snapshot = _browse.CaptureExport(_messageList.GetSelectedMessages());
+        if (snapshot is null)
         {
             MessageBox.ErrorQuery("Error", "No messages to export.", "OK");
             return;
@@ -634,7 +632,7 @@ public class MainWindow : Window
         var columns = _columnConfigService.GetDefaultColumns();
 
         // Collect all unique application property names from all messages
-        var appPropNames = allMessages
+        var appPropNames = snapshot.Loaded
             .SelectMany(m => m.ApplicationProperties.Keys)
             .Distinct()
             .OrderBy(k => k)
@@ -643,14 +641,11 @@ public class MainWindow : Window
         // Add application properties as columns
         foreach (var propName in appPropNames)
         {
-            if (!columns.Any(c => c.Name == propName))
-            {
-                columns.Add(new ColumnConfig(propName, Visible: true, IsApplicationProperty: true));
-            }
+            columns.Add(new ColumnConfig(propName, Visible: true, IsApplicationProperty: true));
         }
 
         _isModalOpen = true;
-        var dialog = new ExportDialog(allMessages.Count, selectedMessages.Count, columns);
+        var dialog = new ExportDialog(snapshot, columns);
         Application.Run(dialog);
         _isModalOpen = false;
 
@@ -659,9 +654,7 @@ public class MainWindow : Window
             return;
         }
 
-        var messagesToExport = dialog.Result.ExportAll
-            ? allMessages
-            : selectedMessages;
+        var options = dialog.Result;
 
         // Get or prompt for export directory
         var exportDir = _settingsStore.Settings.ExportDirectory;
@@ -676,19 +669,16 @@ public class MainWindow : Window
         }
 
         // Generate filename: {entity-name}-{timestamp}.db
-        var entityName = SanitizeFilename(_currentNode?.EntityPath ?? "messages");
+        var entityName = SanitizeFilename(snapshot.Source.EntityPath);
         var timestamp = DateTime.Now.ToString("yyyy-MM-ddTHHmmss");
         var filename = $"{entityName}-{timestamp}.db";
         var filePath = Path.Combine(exportDir, filename);
 
         try
         {
-            await _exportService.ExportAsync(
-                messagesToExport,
-                dialog.Result.SelectedColumns,
-                filePath);
+            await _exportService.ExportAsync(snapshot, options, filePath);
 
-            MessageBox.Query("Export Complete", $"Exported {messagesToExport.Count} messages to:\n{filePath}", "OK");
+            MessageBox.Query("Export Complete", $"Exported {(options.ExportAll ? snapshot.Loaded.Count : snapshot.Selected.Count)} messages to:\n{filePath}", "OK");
         }
         catch (Exception ex)
         {

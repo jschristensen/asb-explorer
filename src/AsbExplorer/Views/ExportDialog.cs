@@ -8,54 +8,40 @@ public class ExportDialog : Dialog
 {
     private readonly RadioGroup _scopeRadio;
     private readonly List<CheckBox> _columnCheckboxes = [];
-    private readonly List<string> _columnNames;
+    private readonly List<ColumnConfig> _columns;
 
     public ExportOptions? Result { get; private set; }
 
-    public ExportDialog(int totalCount, int selectedCount, List<ColumnConfig> columns)
+    public ExportDialog(ExportSnapshot snapshot, List<ColumnConfig> columns)
     {
         Title = "Export to SQLite";
-        Width = 50;
+        Width = Dim.Percent(90);
 
-        // Calculate height: scope(3) + separator(1) + columns header(1) + columns + buttons(2) + padding
-        var columnCount = columns.Count + 1; // +1 for Body
-        var contentHeight = 3 + 1 + 1 + columnCount + 4;
-        Height = Math.Min(contentHeight, 30);
+        Height = Math.Min(columns.Count + 10, 30);
 
-        _columnNames = columns.Select(c => c.Name).ToList();
-        _columnNames.Add("Body"); // Body is always available
+        _columns = columns;
 
         // Scope selection
         var scopeLabel = new Label
         {
-            Text = "Export scope:",
+            Text = $"Source: {snapshot.Source.ConnectionName} / {snapshot.Source.DisplayName}",
             X = 1,
             Y = 1
         };
 
-        var scopeOptions = new[]
-        {
-            $"All loaded messages ({totalCount})",
-            $"Selected messages ({selectedCount})"
-        };
+        var scopeOptions = new List<string> { $"All loaded messages ({snapshot.Loaded.Count})" };
+        if (snapshot.Selected.Count > 0) scopeOptions.Add($"Selected messages ({snapshot.Selected.Count})");
 
         _scopeRadio = new RadioGroup
         {
             X = 1,
             Y = 2,
-            RadioLabels = scopeOptions
+            RadioLabels = scopeOptions.ToArray()
         };
 
-        // Disable "Selected" option if nothing selected
-        if (selectedCount == 0)
+        var bodyNotice = new Label
         {
-            _scopeRadio.SelectedItem = 0;
-        }
-
-        // Separator
-        var separator = new Label
-        {
-            Text = new string('─', 46),
+            Text = "Message bodies are always included.",
             X = 1,
             Y = 4
         };
@@ -63,7 +49,7 @@ public class ExportDialog : Dialog
         // Columns section
         var columnsLabel = new Label
         {
-            Text = "Columns to export:",
+            Text = "Additional columns to export:",
             X = 1,
             Y = 5
         };
@@ -78,12 +64,12 @@ public class ExportDialog : Dialog
             CanFocus = true
         };
         checkboxContainer.VerticalScrollBar.AutoShow = true;
-        checkboxContainer.SetContentSize(new Size(45, _columnNames.Count));
+        checkboxContainer.SetContentSize(new Size(45, columns.Count));
 
-        for (var i = 0; i < _columnNames.Count; i++)
+        for (var i = 0; i < columns.Count; i++)
         {
-            var name = _columnNames[i];
-            var isAppProp = columns.Any(c => c.Name == name && c.IsApplicationProperty);
+            var name = columns[i].Name;
+            var isAppProp = columns[i].IsApplicationProperty;
             var suffix = isAppProp ? " (app)" : "";
 
             var cb = new CheckBox
@@ -114,24 +100,18 @@ public class ExportDialog : Dialog
         };
         cancelButton.Accepting += (s, e) => Application.RequestStop();
 
-        Add(scopeLabel, _scopeRadio, separator, columnsLabel, checkboxContainer, exportButton, cancelButton);
+        Add(scopeLabel, _scopeRadio, bodyNotice, columnsLabel, checkboxContainer, exportButton, cancelButton);
     }
 
     private void DoExport()
     {
-        var selectedColumns = new List<string>();
+        var selectedColumns = new List<ColumnConfig>();
         for (var i = 0; i < _columnCheckboxes.Count; i++)
         {
             if (_columnCheckboxes[i].CheckedState == CheckState.Checked)
             {
-                selectedColumns.Add(_columnNames[i]);
+                selectedColumns.Add(_columns[i]);
             }
-        }
-
-        if (selectedColumns.Count == 0)
-        {
-            MessageBox.ErrorQuery("Error", "Select at least one column to export.", "OK");
-            return;
         }
 
         Result = new ExportOptions(

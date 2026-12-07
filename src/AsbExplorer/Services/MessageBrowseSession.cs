@@ -9,6 +9,7 @@ public sealed class MessageBrowseSession(
 {
     private long _generation;
     private BrokerAddress? _source;
+    private IReadOnlyList<PeekedMessage> _loaded = [];
     private HashSet<PeekedMessage> _rows = new(ReferenceEqualityComparer.Instance);
     public bool IsLoading { get; private set; }
     public event Action<IReadOnlyList<PeekedMessage>>? RowsLoaded;
@@ -18,6 +19,7 @@ public sealed class MessageBrowseSession(
     {
         var generation = ++_generation;
         _source = source;
+        _loaded = [];
         _rows.Clear();
         CountChanged?.Invoke(null);
         IsLoading = source is not null;
@@ -28,7 +30,8 @@ public sealed class MessageBrowseSession(
             var rows = await peek(source, limit);
             if (generation != _generation) return;
             _rows = new(rows, ReferenceEqualityComparer.Instance);
-            RowsLoaded?.Invoke(rows);
+            _loaded = Array.AsReadOnly(rows.ToArray());
+            RowsLoaded?.Invoke(_loaded);
 
             long? total;
             try { total = await count(source); }
@@ -41,6 +44,10 @@ public sealed class MessageBrowseSession(
             if (generation == _generation) IsLoading = false;
         }
     }
+
+    public ExportSnapshot? CaptureExport(IReadOnlyList<PeekedMessage> selected) =>
+        _source is not null && _loaded.Count > 0 && selected.All(_rows.Contains)
+            ? new ExportSnapshot(_source, _loaded, selected.ToArray()) : null;
 
     public BrowseSelection? Capture(IReadOnlyList<PeekedMessage> selected) =>
         _source is { IsDeadLetter: true } && selected.Count > 0 && selected.All(_rows.Contains)
