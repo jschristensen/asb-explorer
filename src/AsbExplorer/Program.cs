@@ -18,6 +18,17 @@ services.AddSingleton<ApplicationPropertyScanner>();
 services.AddSingleton<MessageExportService>();
 services.AddSingleton<MainWindow>();
 
+if (args is ["--startup-smoke"])
+{
+    // Validate the packaged service graph and native SQLite dependency without
+    // constructing profile stores, opening broker connections or starting the TUI.
+    await using var smokeProvider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateOnBuild = true });
+    using var database = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+    database.Open();
+    Console.WriteLine("Startup OK");
+    return;
+}
+
 var provider = services.BuildServiceProvider();
 
 // Load data BEFORE Application.Init() to avoid sync context deadlock

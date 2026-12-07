@@ -6,17 +6,21 @@ on:
       - 'v*'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  tests:
+    uses: ./.github/workflows/build-test.yml
+
   build:
+    needs: tests
     strategy:
       matrix:
         include:
           - os: windows-latest
             rid: win-x64
             artifact: asb-explorer-win-x64.zip
-          - os: macos-latest
+          - os: macos-15-intel
             rid: osx-x64
             artifact: asb-explorer-osx-x64.tar.gz
           - os: macos-latest
@@ -49,6 +53,19 @@ jobs:
         run: |
           tar -czvf ${{ matrix.artifact }} -C ./publish .
 
+      - name: Smoke test unpacked executable (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          Expand-Archive -Path ${{ matrix.artifact }} -DestinationPath ./unpacked
+          python scripts/check-startup.py ./unpacked/asb-explorer.exe
+
+      - name: Smoke test unpacked executable (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          mkdir unpacked
+          tar -xzf ${{ matrix.artifact }} -C unpacked
+          python3 scripts/check-startup.py ./unpacked/asb-explorer
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
@@ -56,6 +73,8 @@ jobs:
           path: ${{ matrix.artifact }}
 
   release:
+    permissions:
+      contents: write
     needs: build
     runs-on: ubuntu-latest
 
