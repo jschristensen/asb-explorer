@@ -41,6 +41,9 @@ public class MessageListView : FrameView
     public event Action? ExportRequested;
     public event Action? DeleteSelectedRequested;
 
+    public PeekedMessage? HighlightedMessage => _tableView.SelectedRow >= 0 && _tableView.SelectedRow < _messages.Count
+        ? _messages[_tableView.SelectedRow] : null;
+
     public int CurrentLimit => LimitOptions[_currentLimitIndex];
 
     public bool IsDeadLetterMode
@@ -842,6 +845,7 @@ public class MessageListView : FrameView
 
     public void SetMessages(IReadOnlyList<PeekedMessage> messages)
     {
+        var highlighted = HighlightedMessage?.SequenceNumber;
         _allMessages = messages;
 
         // Apply filter if active
@@ -856,6 +860,15 @@ public class MessageListView : FrameView
 
         _messages = displayMessages;
         RebuildTable();
+        if (highlighted is not null)
+        {
+            for (var i = 0; i < _messages.Count; i++)
+                if (_messages[i].SequenceNumber == highlighted)
+                {
+                    _tableView.SelectedRow = i;
+                    break;
+                }
+        }
         UpdateTitle();
         UpdateExportButtonVisibility();
     }

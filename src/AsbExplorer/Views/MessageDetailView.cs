@@ -14,6 +14,7 @@ public class MessageDetailView : FrameView
     private readonly JsonBodyView _bodyContainer;
     private readonly MessageFormatter _formatter;
     private readonly DataTable _propsDataTable;
+    private PeekedMessage? _displayed;
 
     public MessageDetailView(MessageFormatter formatter, SettingsStore settingsStore)
     {
@@ -122,7 +123,16 @@ public class MessageDetailView : FrameView
 
     public void SetMessage(PeekedMessage message)
     {
-        // Properties
+        var changes = DetailRefresh.Changes(_displayed, message);
+        _displayed = message;
+        if (changes.Properties) SetProperties(message);
+        if (!changes.Body) return;
+        var (content, format) = _formatter.Format(message.Body, message.ContentType);
+        _bodyContainer.SetContent(content, format, TryGetRawText(message.Body) ?? content);
+    }
+
+    private void SetProperties(PeekedMessage message)
+    {
         _propsDataTable.Rows.Clear();
 
         _propsDataTable.Rows.Add("MessageId", message.MessageId);
@@ -180,10 +190,6 @@ public class MessageDetailView : FrameView
 
         _propertiesTable.Table = new DataTableSource(_propsDataTable);
 
-        // Body
-        var (content, format) = _formatter.Format(message.Body, message.ContentType);
-        var rawContent = TryGetRawText(message.Body) ?? content;
-        _bodyContainer.SetContent(content, format, rawContent);
     }
 
     private static string? TryGetRawText(BinaryData body)
@@ -240,6 +246,7 @@ public class MessageDetailView : FrameView
 
     public void Clear()
     {
+        _displayed = null;
         _propsDataTable.Rows.Clear();
         _propertiesTable.Table = new DataTableSource(_propsDataTable);
         _bodyContainer.Clear();

@@ -126,7 +126,12 @@ public class MainWindow : Window
         _statusBar.Add(_refreshingLabel);
 
         // Wire up events
-        _browse.RowsLoaded += _messageList.SetMessages;
+        _browse.RowsLoaded += rows =>
+        {
+            _messageList.SetMessages(rows);
+            if (_messageList.HighlightedMessage is { } selected) OnMessageSelected(selected);
+            else { _pendingMessage = null; _messageDetail.Clear(); }
+        };
         _browse.CountChanged += _messageList.SetTotalMessageCount;
         _treePanel.NodeSelected += OnNodeSelected;
         _treePanel.AddConnectionClicked += ShowAddConnectionDialog;
@@ -421,13 +426,17 @@ public class MainWindow : Window
 
     private async void OnNodeSelected(TreeNodeModel? node)
     {
+        var previous = _currentNode is null ? null : BrokerAddress.Resolve(_currentNode);
         _currentNode = node;
         var address = node is null ? null : BrokerAddress.Resolve(node);
-        _pendingMessage = null;
-        _messageDetail.Clear();
-        _messageList.Clear();
-        _messageList.IsDeadLetterMode = address?.IsDeadLetter == true;
-        _messageList.SetEntity(address?.ConnectionName, address?.ColumnSettingsPath, address?.DisplayName);
+        if (address is null || address != previous)
+        {
+            _pendingMessage = null;
+            _messageDetail.Clear();
+            _messageList.Clear();
+            _messageList.IsDeadLetterMode = address?.IsDeadLetter == true;
+            _messageList.SetEntity(address?.ConnectionName, address?.ColumnSettingsPath, address?.DisplayName);
+        }
         try
         {
             await _browse.LoadAsync(address, _currentMessageLimit);
