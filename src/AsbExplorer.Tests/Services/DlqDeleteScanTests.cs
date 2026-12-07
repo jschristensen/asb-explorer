@@ -28,12 +28,12 @@ public class DlqDeleteScanTests : IAsyncLifetime
     public async Task Rotated_profile_handles_new_recovery_while_original_finishes_lock_cleanup()
     {
         var held = new Receiver(2) { Gate = new(TaskCreationOptions.RunContinuationsAsynchronously) };
-        var original = new Client(held);
+        var original = new Client(held) { FailDispose = true };
         var replacement = new Receiver(1);
         await using var pool = new ConnectionClients(_profiles,
             key => key == "first" ? original : new Client(replacement), _ => throw new NotSupportedException());
         var recovery = new MessageRequeueService(pool);
-        var removing = recovery.CompleteFromQueueDlqAsync("test", "queue", 2);
+        var removing = recovery.DeleteMessagesAsync("test", "queue", null, [Message(2), Message(3)]);
         try
         {
             await held.Abandoning.Task.WaitAsync(TimeSpan.FromSeconds(5));
@@ -43,7 +43,9 @@ public class DlqDeleteScanTests : IAsyncLifetime
             Assert.False(original.Disposed);
         }
         finally { held.Gate.SetResult(); }
-        Assert.True((await removing).Success);
+        var result = await removing;
+        Assert.Equal((1, 1), (result.SuccessCount, result.FailureCount));
+        Assert.Equal(3, Assert.Single(result.Failures).SequenceNumber);
         Assert.True(original.Disposed);
     }
 
@@ -113,6 +115,47 @@ public class DlqDeleteScanTests : IAsyncLifetime
         Assert.Equal(failure.Error, single.ErrorMessage);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Receiver_close_failure_preserves_settlements(bool replay)
+    {
+        var service = Service(new Receiver(2) { FailCompletion = 2, FailDispose = true });
+        var selection = new BrowseSelection(new("test", "queue", null, true), [Message(1), Message(2)]);
+        if (replay)
+        {
+            var outcomes = await selection.ReplayAsync(service, true);
+            Assert.All(outcomes, o => Assert.Equal(ReplaySend.Acknowledged, o.Send));
+            Assert.Equal([(1L, ReplayRemoval.Confirmed), (2L, ReplayRemoval.Unconfirmed)],
+                outcomes.Select(o => (o.SequenceNumber, o.Removal)));
+            Assert.Contains("lock lost", outcomes[1].RemovalError);
+        }
+        else
+        {
+            var result = await selection.DeleteAsync(service, null);
+            Assert.Equal((1, 1), (result.SuccessCount, result.FailureCount));
+            var failure = Assert.Single(result.Failures);
+            Assert.Equal(2, failure.SequenceNumber);
+            Assert.Contains("lock lost", failure.Error);
+        }
+    }
+
+    [Fact]
+    public async Task Cancellation_after_confirmation_identifies_only_unconfirmed_removals()
+    {
+        using var cts = new CancellationTokenSource();
+        var receiver = new Receiver(3) { WaitForCancellation = 2 };
+        var result = await Service(receiver).DeleteMessagesAsync("test", "queue", null,
+            [Message(1), Message(2), Message(4)], (_, _) => cts.Cancel(), cts.Token);
+
+        Assert.Equal((1, 2), (result.SuccessCount, result.FailureCount));
+        var failures = result.Failures.ToDictionary(f => f.SequenceNumber, f => f.Error);
+        Assert.Contains("cancel", failures[2], StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("not currently receivable", failures[4]);
+        Assert.Equal(2, receiver.Abandoned);
+        Assert.True(receiver.Disposed);
+    }
+
     [Fact]
     public async Task Cancellation_releases_all_outstanding_locks_before_disposal()
     {
@@ -149,7 +192,7 @@ public class DlqDeleteScanTests : IAsyncLifetime
         Assert.Equal((3, 3), progress.Last());
     }
 
-    private static PeekedMessage Message(long seq) => new("id", seq, default, null, 0, null, null, null, default, null,
+    private static PeekedMessage Message(long seq) => new("id", seq, default, null, 0, null, null, null, TimeSpan.FromDays(1), null,
         new Dictionary<string, object>(), BinaryData.FromString("{}"));
 
     private Task<BulkRequeueResult> Delete(Receiver receiver, params long[] selected) =>
@@ -165,7 +208,9 @@ public class DlqDeleteScanTests : IAsyncLifetime
     private sealed class Client(Receiver receiver) : ServiceBusClient
     {
         public bool Disposed;
-        public override ValueTask DisposeAsync() { Disposed = true; return default; }
+        public bool FailDispose;
+        public override ValueTask DisposeAsync() { Disposed = true; return FailDispose ? ValueTask.FromException(new IOException("client close")) : default; }
+        public override ServiceBusSender CreateSender(string queueOrTopicName) => new MessageReplayTests.Sender(2);
 
         public override ServiceBusReceiver CreateReceiver(string topicName, string subscriptionName, ServiceBusReceiverOptions options)
         {
@@ -179,6 +224,8 @@ public class DlqDeleteScanTests : IAsyncLifetime
     private sealed class Receiver(int count) : ServiceBusReceiver
     {
         public long? FailCompletion;
+        public bool FailDispose;
+        public long? WaitForCancellation;
         public Action? AfterReceive;
         public ConcurrentBag<long> Completions = [];
         private int received;
@@ -199,6 +246,7 @@ public class DlqDeleteScanTests : IAsyncLifetime
         public override Task CompleteMessageAsync(ServiceBusReceivedMessage message, CancellationToken cancellationToken)
         {
             Completions.Add(message.SequenceNumber);
+            if (message.SequenceNumber == WaitForCancellation) return Task.Delay(Timeout.Infinite, cancellationToken);
             return message.SequenceNumber == FailCompletion ? Task.FromException(new InvalidOperationException("lock lost")) : Task.CompletedTask;
         }
 
@@ -209,6 +257,6 @@ public class DlqDeleteScanTests : IAsyncLifetime
             Interlocked.Increment(ref Abandoned);
         }
 
-        public override ValueTask DisposeAsync() { Disposed = true; return ValueTask.CompletedTask; }
+        public override ValueTask DisposeAsync() { Disposed = true; return FailDispose ? ValueTask.FromException(new IOException("receiver close")) : default; }
     }
 }

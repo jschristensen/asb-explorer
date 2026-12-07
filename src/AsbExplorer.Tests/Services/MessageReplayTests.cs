@@ -158,7 +158,7 @@ public class MessageReplayTests
     private static PeekedMessage Message(int i) => new($"id-{i}", i, DateTimeOffset.UtcNow, null, 0,
         null, null, null, TimeSpan.FromDays(1), null, new Dictionary<string, object>(), BinaryData.FromString("original"));
 
-    private sealed class Sender(int capacity, int failBatch = 0, Exception? failure = null) : ServiceBusSender
+    internal sealed class Sender(int capacity, int failBatch = 0, Exception? failure = null) : ServiceBusSender
     {
         private readonly Dictionary<ServiceBusMessageBatch, List<ServiceBusMessage>> _batches = [];
         public List<List<ServiceBusMessage>> Sends { get; } = [];

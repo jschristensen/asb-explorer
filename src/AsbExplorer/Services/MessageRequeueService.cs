@@ -101,10 +101,28 @@ public class MessageRequeueService(ConnectionClients clients) : IMessageRequeueS
 
         var sequenceNumbers = messages.Select(m => m.SequenceNumber).ToHashSet();
 
-        await using var lease = await clients.AcquireAsync(connectionName);
-        return await RemoveFromDlqAsync(
-            lease?.Messaging, entityPath, topicName, sequenceNumbers,
-            onProgress, cancellationToken);
+        return await RemoveWithLeaseAsync(connectionName, entityPath, topicName, sequenceNumbers, onProgress, cancellationToken);
+    }
+
+    private async Task<BulkRequeueResult> RemoveWithLeaseAsync(string connectionName, string entityPath,
+        string? topicName, HashSet<long> sequenceNumbers, Action<int, int>? onProgress = null,
+        CancellationToken cancellationToken = default)
+    {
+        var lease = await clients.AcquireAsync(connectionName);
+        return await RemoveAndCloseAsync(lease, () => RemoveFromDlqAsync(lease?.Messaging, entityPath,
+            topicName, sequenceNumbers, onProgress, cancellationToken));
+    }
+
+    private static async Task<BulkRequeueResult> RemoveAndCloseAsync(IAsyncDisposable? resource, Func<Task<BulkRequeueResult>> remove)
+    {
+        BulkRequeueResult? result = null;
+        try
+        {
+            await using var owned = resource;
+            result = await remove();
+        }
+        catch when (result != null) { /* SDK close cannot undo a recorded settlement. */ }
+        return result;
     }
 
     private static async Task<BulkRequeueResult> RemoveFromDlqAsync(
@@ -121,10 +139,16 @@ public class MessageRequeueService(ConnectionClients clients) : IMessageRequeueS
             return new BulkRequeueResult(0, sequenceNumbers.Count, connectionFailures);
         }
 
-        await using var receiver = topicName is not null
+        var receiver = topicName is not null
             ? client.CreateReceiver(topicName, entityPath, DlqReceiverOptions)
             : client.CreateReceiver(entityPath, DlqReceiverOptions);
 
+        return await RemoveAndCloseAsync(receiver, () => SettleSelectedAsync(receiver, sequenceNumbers, onProgress, cancellationToken));
+    }
+
+    private static async Task<BulkRequeueResult> SettleSelectedAsync(ServiceBusReceiver receiver,
+        HashSet<long> sequenceNumbers, Action<int, int>? onProgress, CancellationToken cancellationToken)
+    {
         var selected = new Dictionary<long, ServiceBusReceivedMessage>();
         var received = new List<ServiceBusReceivedMessage>();
         var confirmed = new ConcurrentBag<ServiceBusReceivedMessage>();
@@ -178,6 +202,14 @@ public class MessageRequeueService(ConnectionClients clients) : IMessageRequeueS
                     onProgress?.Invoke(current, sequenceNumbers.Count);
                 });
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested && !confirmed.IsEmpty)
+        {
+            // Workers have joined. Keep both acknowledged and failed completions; only the rest are unresolved.
+            var unresolved = selected.Keys.Except(confirmed.Select(m => m.SequenceNumber))
+                .Except(failures.Select(f => f.SequenceNumber)).ToArray();
+            foreach (var seq in unresolved)
+                failures.Add((seq, "DLQ completion not confirmed: operation cancelled."));
+        }
         finally
         {
             // Keep the receiver alive until all release attempts finish, even on cancellation.
@@ -229,8 +261,7 @@ public class MessageRequeueService(ConnectionClients clients) : IMessageRequeueS
     {
         try
         {
-            await using var lease = await clients.AcquireAsync(connectionName);
-            var result = await RemoveFromDlqAsync(lease?.Messaging, entityPath, topicName, [sequenceNumber]);
+            var result = await RemoveWithLeaseAsync(connectionName, entityPath, topicName, [sequenceNumber]);
             return result.SuccessCount == 1
                 ? new RequeueResult(true, null)
                 : new RequeueResult(false, result.Failures.Single().Error);
