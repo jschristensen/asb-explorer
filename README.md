@@ -48,6 +48,16 @@ Run `asb-explorer` and click "+ Add connection" to configure your Service Bus co
 | `Esc` | Back / Close |
 | `Ctrl+Q` | Quit |
 
+## Pi contributor widget
+
+In a trusted Pi session in this repo, `/reload` loads the ticket widget above the editor. It follows tickets with claimed tasks first, then open tasks (newest ticket breaks ties). No unfinished tasks means no automatic widget.
+
+- **Ctrl+Alt+T** or `/ticket toggle`: hide/show the task rows without hiding ticket progress.
+- `/ticket <id>`: pin a ticket for this session, even if it is complete.
+- `/ticket auto`: resume following active work.
+
+The widget reads local project memory without changing tickets or tasks. Changes from other workers appear within a few seconds.
+
 ## License
 
 MIT
