@@ -15,6 +15,8 @@ public record PeekedMessage(
     BinaryData Body
 )
 {
+    public string? DeadLetterReason { get; init; }
+    public string? DeadLetterErrorDescription { get; init; }
     public Guid ConnectionGeneration { get; init; }
     public long BodySizeBytes => Body.ToMemory().Length;
 }

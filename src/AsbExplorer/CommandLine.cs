@@ -1,5 +1,7 @@
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using AsbExplorer.Models;
 using AsbExplorer.Services;
 
 namespace AsbExplorer;
@@ -11,11 +13,18 @@ public static class CommandLine
     {
         if (args is ["--help"])
         {
-            await output.WriteLineAsync("Usage: asb-explorer [--help | connections list | dlq list --connection NAME]");
+            await output.WriteLineAsync("""
+                Usage: asb-explorer --help
+                       asb-explorer connections list
+                       asb-explorer dlq list --connection NAME
+                       asb-explorer dlq peek --connection NAME (--queue QUEUE | --topic TOPIC --subscription SUB)
+                           [--limit N] [--from-sequence N] [--include-body]
+                """);
             return 0;
         }
 
-        var connection = args is ["dlq", "list", "--connection", var name] ? name : null;
+        var peek = args is ["dlq", "peek", ..] ? PeekOptions.Parse(args) : null;
+        var connection = args is ["dlq", "list", "--connection", var name] ? name : peek?.Connection;
         if (args is not ["connections", "list"] && (string.IsNullOrWhiteSpace(connection)
             || connection.StartsWith("--", StringComparison.Ordinal)
             || connection.Contains("Endpoint=", StringComparison.OrdinalIgnoreCase)))
@@ -45,6 +54,16 @@ public static class CommandLine
 
             try
             {
+                if (peek != null)
+                {
+                    var address = new BrokerAddress(selected.Name, peek.Entity, peek.Topic, IsDeadLetter: true);
+                    var messages = await new MessagePeekService(clients)
+                        .PeekMessagesAsync(address, peek.Limit, peek.FromSequence);
+                    foreach (var message in messages)
+                        await output.WriteLineAsync(PeekJson.Serialize(address, message, peek.IncludeBody));
+                    return 0;
+                }
+
                 var service = new ServiceBusConnectionService(profiles, clients);
                 await foreach (var (address, count) in service.GetDeadLetterCountsAsync(selected.Name))
                 {
@@ -56,7 +75,9 @@ public static class CommandLine
             }
             catch (Exception)
             {
-                await error.WriteLineAsync("Cannot list DLQs. Check the connection profile and administration access.");
+                await error.WriteLineAsync(peek != null
+                    ? "Cannot peek DLQ. Check the connection profile, target and listen access."
+                    : "Cannot list DLQs. Check the connection profile and administration access.");
                 return 1;
             }
             return 0;
@@ -68,6 +89,53 @@ public static class CommandLine
             await output.WriteLineAsync(line);
         }
         return 0;
+    }
+}
+
+internal record PeekOptions(string Connection, string Entity, string? Topic, int Limit, long? FromSequence, bool IncludeBody)
+{
+    public static PeekOptions? Parse(string[] args)
+    {
+        string? connection = null, queue = null, topic = null, subscription = null;
+        int limit = 50;
+        long? from = null;
+        var seen = new HashSet<string>();
+        for (int i = 2; i < args.Length; i++)
+        {
+            var option = args[i];
+            if (!seen.Add(option)) return null;
+            if (option == "--include-body") continue;
+            if (++i == args.Length) return null;
+            var value = args[i];
+            if (string.IsNullOrWhiteSpace(value) || value.StartsWith("--", StringComparison.Ordinal)
+                || value.Contains("Endpoint=", StringComparison.OrdinalIgnoreCase)) return null;
+            switch (option)
+            {
+                case "--connection": connection = value; break;
+                case "--queue": queue = value; break;
+                case "--topic": topic = value; break;
+                case "--subscription": subscription = value; break;
+                case "--limit":
+                    if (!int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out limit) || limit < 1)
+                        return null;
+                    break;
+                case "--from-sequence":
+                    if (!long.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out long sequence))
+                        return null;
+                    from = sequence;
+                    break;
+                default: return null;
+            }
+        }
+
+        if (connection is null) return null;
+        var includeBody = seen.Contains("--include-body");
+        return (queue, topic, subscription) switch
+        {
+            (not null, null, null) => new(connection, queue, null, limit, from, includeBody),
+            (null, not null, not null) => new(connection, subscription, topic, limit, from, includeBody),
+            _ => null
+        };
     }
 }
 

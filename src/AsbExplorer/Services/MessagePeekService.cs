@@ -39,6 +39,7 @@ public class MessagePeekService(ConnectionClients clients)
             allMessages.AddRange(batch);
 
             // Next batch starts after the last message's sequence number
+            if (batch[^1].SequenceNumber == long.MaxValue) break;
             currentFromSequence = batch[^1].SequenceNumber + 1;
         }
 
@@ -57,6 +58,11 @@ public class MessagePeekService(ConnectionClients clients)
                 : m.ScheduledEnqueueTime,
             ApplicationProperties: m.ApplicationProperties,
             Body: m.Body
-        ) { ConnectionGeneration = lease.GenerationId }).ToList();
+        )
+        {
+            DeadLetterReason = m.DeadLetterReason,
+            DeadLetterErrorDescription = m.DeadLetterErrorDescription,
+            ConnectionGeneration = lease.GenerationId
+        }).ToList();
     }
 }
