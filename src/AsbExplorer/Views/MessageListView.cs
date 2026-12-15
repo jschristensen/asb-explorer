@@ -21,7 +21,7 @@ public class MessageListView : FrameView
     private string? _currentEntityName;
     private readonly Button _limitButton;
     private int _currentLimitIndex;
-    private static readonly int[] LimitOptions = [100, 500, 1000, 2500, 5000];
+    private static readonly int[] LimitOptions = [100, 500, 1000, 2500, 5000, 10000];
     private readonly Label _messageCountLabel;
     private long? _totalMessageCount;
     private readonly SettingsStore _settingsStore;
