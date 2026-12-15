@@ -1,3 +1,4 @@
+using AsbExplorer;
 using Microsoft.Extensions.DependencyInjection;
 using Terminal.Gui;
 using AsbExplorer.Services;
@@ -27,7 +28,14 @@ if (args is ["--startup-smoke"])
     using var database = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
     database.Open();
     Console.WriteLine("Startup OK");
-    return;
+    return 0;
+}
+
+if (args.Length != 0)
+{
+    Console.OutputEncoding = new System.Text.UTF8Encoding(false);
+    await using var cliProvider = services.BuildServiceProvider();
+    return await CommandLine.RunAsync(args, cliProvider.GetRequiredService<ConnectionStore>(), Console.Out, Console.Error);
 }
 
 var provider = services.BuildServiceProvider();
@@ -72,3 +80,5 @@ finally
         await asyncDisposable.DisposeAsync();
     }
 }
+
+return 0;
