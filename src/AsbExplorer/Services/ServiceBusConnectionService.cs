@@ -33,6 +33,21 @@ public class ServiceBusConnectionService(ConnectionStore connectionStore, Connec
         }
     }
 
+    public async IAsyncEnumerable<(BrokerAddress Address, long Count)> GetDeadLetterCountsAsync(string connectionName)
+    {
+        await using var lease = await clients.AcquireAsync(connectionName)
+            ?? throw new InvalidOperationException("Unknown connection profile.");
+        var admin = lease.Administration;
+        await foreach (var queue in admin.GetQueuesRuntimePropertiesAsync())
+            yield return (new(connectionName, queue.Name, null, true), queue.DeadLetterMessageCount);
+
+        await foreach (var topic in admin.GetTopicsAsync())
+        {
+            await foreach (var sub in admin.GetSubscriptionsRuntimePropertiesAsync(topic.Name))
+                yield return (new(connectionName, sub.SubscriptionName, topic.Name, true), sub.DeadLetterMessageCount);
+        }
+    }
+
     public Task<long> GetMessageCountAsync(BrokerAddress address)
     {
         var (connection, entity, topic, deadLetter) = address;

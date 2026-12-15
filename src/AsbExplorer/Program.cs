@@ -35,7 +35,8 @@ if (args.Length != 0)
 {
     Console.OutputEncoding = new System.Text.UTF8Encoding(false);
     await using var cliProvider = services.BuildServiceProvider();
-    return await CommandLine.RunAsync(args, cliProvider.GetRequiredService<ConnectionStore>(), Console.Out, Console.Error);
+    return await CommandLine.RunAsync(args, cliProvider.GetRequiredService<ConnectionStore>(),
+        cliProvider.GetRequiredService<ConnectionClients>(), Console.Out, Console.Error);
 }
 
 var provider = services.BuildServiceProvider();
