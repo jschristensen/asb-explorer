@@ -58,12 +58,13 @@ The command tests the rules in `.semgrep/`, then scans the application C# source
 
 ## Pi contributor widget
 
-In a trusted Pi session in this repo, `/reload` loads the ticket widget above the editor. It follows tickets with claimed tasks first, then open tasks (newest ticket breaks ties). No unfinished tasks means no automatic widget.
+The ticket widget is now a global Pi extension, not bundled with this repository. If installed, `/reload` loads it above the editor in a trusted Pi session. It initially selects a ticket with claimed tasks first, then open tasks (newest ticket breaks ties). When all tasks on the displayed ticket finish, a summary with every task crossed out appears in the transcript. The widget disappears and stays idle, including after reload, until you select another ticket.
 
 - **Ctrl+Alt+T** or `/ticket toggle`: hide/show the entire widget without changing its pin.
 - Click the ticket header in fullscreen Pi, or use `/ticket plan` in either mode, to read the saved plan in a focused Markdown dialog. Scroll with ↑/↓ or PgUp/PgDn; Esc dismisses it even if focus has moved back to the editor. Opening the plan does not fold the tasks.
-- `/ticket <id>`: pin a ticket for this session, even if it is complete.
-- `/ticket auto`: resume following active work.
+- `/ticket`: fuzzy-search tickets and tasks by title or ID. The picker starts with active tickets and tasks. Ctrl-S cycles Active / Completed / All; Ctrl-T cycles Tickets + tasks / Tickets / Tasks. You can also click either filter in fullscreen Pi. Filters keep your query, and task status is independent of its parent ticket. Use ↑/↓ and Enter to preview a result. In the preview, `p` pins the ticket (the parent ticket for a task); completed tickets are read-only. Esc returns to the same search and selection. Esc again closes the picker.
+- `/ticket <id>`: display that ticket, or read its plan if it is already complete.
+- `/ticket auto`: explicitly select an active ticket.
 
 The widget reads local project memory without changing tickets or tasks. Changes from other workers appear within a few seconds.
 
