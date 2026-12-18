@@ -9,6 +9,10 @@ internal static class PeekJson
 {
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
 
+    /// <summary>
+    /// Returns one JSON record without a trailing newline. When requested, the body
+    /// is a string, even for JSON payloads. Check bodyEncoding before decoding it.
+    /// </summary>
     public static string Serialize(BrokerAddress address, PeekedMessage message, bool includeBody)
     {
         var row = new JsonObject { ["connection"] = address.ConnectionName };
@@ -21,6 +25,7 @@ internal static class PeekJson
         }
 
         row["messageId"] = message.MessageId;
+        // JavaScript numbers cannot represent every 64-bit sequence number exactly.
         row["sequenceNumber"] = message.SequenceNumber.ToString(CultureInfo.InvariantCulture);
         row["enqueuedTime"] = message.EnqueuedTime;
         row["subject"] = message.Subject;
@@ -32,7 +37,7 @@ internal static class PeekJson
         row["deadLetterErrorDescription"] = message.DeadLetterErrorDescription;
         var properties = new JsonObject();
         foreach (var (key, value) in message.ApplicationProperties)
-            properties[key] = PropertyValue(value);
+            properties[key] = ToJsonValue(value);
         row["applicationProperties"] = properties;
         if (includeBody)
         {
@@ -52,7 +57,7 @@ internal static class PeekJson
     }
 
     // Map SDK scalar values explicitly; trimmed builds cannot reflect over object values.
-    private static JsonNode? PropertyValue(object? value) => value switch
+    private static JsonNode? ToJsonValue(object? value) => value switch
     {
         null => null,
         byte[] bytes => Convert.ToBase64String(bytes),

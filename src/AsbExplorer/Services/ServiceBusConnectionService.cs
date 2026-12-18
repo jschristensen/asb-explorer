@@ -33,6 +33,15 @@ public class ServiceBusConnectionService(ConnectionStore connectionStore, Connec
         }
     }
 
+    /// <summary>
+    /// Lists each queue and subscription in the saved connection with its dead-letter
+    /// message count, including zero. This requires Service Bus administration access.
+    /// </summary>
+    /// <remarks>
+    /// Counts can change while you read them. If enumeration fails, the addresses
+    /// already returned may be only part of the list.
+    /// </remarks>
+    /// <exception cref="InvalidOperationException">The profile is missing or its environment variable cannot be resolved.</exception>
     public async IAsyncEnumerable<(BrokerAddress Address, long Count)> GetDeadLetterCountsAsync(string connectionName)
     {
         await using var lease = await clients.AcquireAsync(connectionName)
@@ -43,8 +52,8 @@ public class ServiceBusConnectionService(ConnectionStore connectionStore, Connec
 
         await foreach (var topic in admin.GetTopicsAsync())
         {
-            await foreach (var sub in admin.GetSubscriptionsRuntimePropertiesAsync(topic.Name))
-                yield return (new(connectionName, sub.SubscriptionName, topic.Name, true), sub.DeadLetterMessageCount);
+            await foreach (var subscription in admin.GetSubscriptionsRuntimePropertiesAsync(topic.Name))
+                yield return (new(connectionName, subscription.SubscriptionName, topic.Name, true), subscription.DeadLetterMessageCount);
         }
     }
 

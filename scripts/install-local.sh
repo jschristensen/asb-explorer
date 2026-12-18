@@ -1,4 +1,6 @@
 #!/bin/bash
+# Build this checkout and replace the executable only after it passes the startup check.
+# Set INSTALL_DIR to install outside ~/.local/bin. This script does not change PATH.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"

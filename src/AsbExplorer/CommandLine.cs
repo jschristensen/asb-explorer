@@ -6,8 +6,19 @@ using AsbExplorer.Services;
 
 namespace AsbExplorer;
 
+/// <summary>Runs read-only commands without starting the terminal UI.</summary>
 public static class CommandLine
 {
+    /// <summary>
+    /// Runs one command. Pass the arguments after the executable name and use clients
+    /// backed by the same profile store. The caller owns the clients and writers.
+    /// </summary>
+    /// <remarks>
+    /// Data commands write one JSON object per line to <paramref name="output"/>.
+    /// An empty result writes nothing. Keep <paramref name="error"/> separate from the data.
+    /// If the command fails, earlier lines may be valid but the result is incomplete.
+    /// </remarks>
+    /// <returns>0 on success, 1 for a profile or Service Bus failure, or 2 for invalid arguments.</returns>
     public static async Task<int> RunAsync(string[] args, ConnectionStore profiles, ConnectionClients clients,
         TextWriter output, TextWriter error)
     {
@@ -23,7 +34,7 @@ public static class CommandLine
             return 0;
         }
 
-        var peek = args is ["dlq", "peek", ..] ? PeekOptions.Parse(args) : null;
+        var peek = args is ["dlq", "peek", ..] ? PeekOptions.ParseOrNull(args) : null;
         var connection = args is ["dlq", "list", "--connection", var name] ? name : peek?.Connection;
         if (args is not ["connections", "list"] && (string.IsNullOrWhiteSpace(connection)
             || connection.StartsWith("--", StringComparison.Ordinal)
@@ -56,9 +67,9 @@ public static class CommandLine
             {
                 if (peek != null)
                 {
-                    var address = new BrokerAddress(selected.Name, peek.Entity, peek.Topic, IsDeadLetter: true);
+                    var address = new BrokerAddress(selected.Name, peek.EntityName, peek.TopicName, IsDeadLetter: true);
                     var messages = await new MessagePeekService(clients)
-                        .PeekMessagesAsync(address, peek.Limit, peek.FromSequence);
+                        .PeekMessagesAsync(address, peek.Limit, peek.FromSequenceNumber);
                     foreach (var message in messages)
                         await output.WriteLineAsync(PeekJson.Serialize(address, message, peek.IncludeBody));
                     return 0;
@@ -92,9 +103,9 @@ public static class CommandLine
     }
 }
 
-internal record PeekOptions(string Connection, string Entity, string? Topic, int Limit, long? FromSequence, bool IncludeBody)
+internal record PeekOptions(string Connection, string EntityName, string? TopicName, int Limit, long? FromSequenceNumber, bool IncludeBody)
 {
-    public static PeekOptions? Parse(string[] args)
+    public static PeekOptions? ParseOrNull(string[] args)
     {
         string? connection = null, queue = null, topic = null, subscription = null;
         int limit = 50;

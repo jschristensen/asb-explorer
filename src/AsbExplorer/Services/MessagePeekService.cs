@@ -5,6 +5,18 @@ namespace AsbExplorer.Services;
 
 public class MessagePeekService(ConnectionClients clients)
 {
+    /// <summary>
+    /// Reads up to <paramref name="maxMessages"/> messages without locking or removing them.
+    /// Set <c>address.IsDeadLetter</c> to read the dead-letter queue instead of active messages.
+    /// </summary>
+    /// <param name="address">The saved connection and queue or topic subscription to read.</param>
+    /// <param name="maxMessages">The page size. The full page, including bodies, is held in memory.</param>
+    /// <param name="fromSequenceNumber">
+    /// Start at or after this sequence number. Omit it to start at the beginning.
+    /// Sequence numbers can have gaps. Resume at the last returned sequence number plus one.
+    /// Stop on an empty page or at <see cref="long.MaxValue"/>.
+    /// </param>
+    /// <returns>The messages in sequence order, or an empty list if no messages match or the profile is missing.</returns>
     public async Task<IReadOnlyList<PeekedMessage>> PeekMessagesAsync(
         BrokerAddress address,
         int maxMessages = 50,
@@ -18,8 +30,7 @@ public class MessagePeekService(ConnectionClients clients)
             ? lease.Messaging.CreateReceiver(topic, address.EntityPath, options)
             : lease.Messaging.CreateReceiver(address.EntityPath, options);
 
-        // Azure Service Bus SDK limits PeekMessagesAsync to 250 messages per call.
-        // To retrieve more, we need to paginate using fromSequenceNumber.
+        // A short batch does not mean the queue is empty.
         const int batchSize = 250;
         var allMessages = new List<ServiceBusReceivedMessage>();
         long? currentFromSequence = fromSequenceNumber;
