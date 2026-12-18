@@ -5,15 +5,11 @@ using AsbExplorer.Models;
 
 namespace AsbExplorer;
 
-internal static class PeekJson
+internal static class DlqJson
 {
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
 
-    /// <summary>
-    /// Returns one JSON record without a trailing newline. When requested, the body
-    /// is a string, even for JSON payloads. Check bodyEncoding before decoding it.
-    /// </summary>
-    public static string Serialize(BrokerAddress address, PeekedMessage message, bool includeBody)
+    public static JsonObject CreateTarget(BrokerAddress address)
     {
         var row = new JsonObject { ["connection"] = address.ConnectionName };
         if (address.TopicName is null)
@@ -23,7 +19,16 @@ internal static class PeekJson
             row["topic"] = address.TopicName;
             row["subscription"] = address.EntityPath;
         }
+        return row;
+    }
 
+    /// <summary>
+    /// Returns one JSON record without a trailing newline. When requested, the body
+    /// is a string, even for JSON payloads. Check bodyEncoding before decoding it.
+    /// </summary>
+    public static string Serialize(BrokerAddress address, PeekedMessage message, bool includeBody)
+    {
+        var row = CreateTarget(address);
         row["messageId"] = message.MessageId;
         // JavaScript numbers cannot represent every 64-bit sequence number exactly.
         row["sequenceNumber"] = message.SequenceNumber.ToString(CultureInfo.InvariantCulture);

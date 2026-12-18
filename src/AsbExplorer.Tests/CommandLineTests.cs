@@ -13,6 +13,12 @@ public class CommandLineTests : IDisposable
 
     public void Dispose() => Directory.Delete(_home, true);
 
+    private Task WriteProfilesAsync(string json)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(Profiles)!);
+        return File.WriteAllTextAsync(Profiles, json);
+    }
+
     private async Task<(int ExitCode, string Output, string Error)> RunAsync(params string[] args)
     {
         // Run the real entry point using the test host’s framework and dependencies.
@@ -47,8 +53,7 @@ public class CommandLineTests : IDisposable
     [InlineData("--startup-smoke", "Startup OK")]
     public async Task StartupCommands_BypassProfileLoading(string argument, string expected)
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(Profiles)!);
-        await File.WriteAllTextAsync(Profiles, "invalid");
+        await WriteProfilesAsync("invalid");
         var result = await RunAsync(argument);
         Assert.Equal(0, result.ExitCode);
         Assert.Contains(expected, result.Output);
@@ -62,8 +67,7 @@ public class CommandLineTests : IDisposable
     [InlineData("connections", "list", "Endpoint=sb://secret/")]
     public async Task InvalidArguments_ReturnUsageErrorWithoutEchoing(params string[] args)
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(Profiles)!);
-        await File.WriteAllTextAsync(Profiles, "invalid");
+        await WriteProfilesAsync("invalid");
         var result = await RunAsync(args);
         Assert.Equal(2, result.ExitCode);
         Assert.Empty(result.Output);
@@ -73,11 +77,7 @@ public class CommandLineTests : IDisposable
 
     private async Task<(int ExitCode, string Output, string Error)> ListAsync(string? json)
     {
-        if (json != null)
-        {
-            Directory.CreateDirectory(Path.GetDirectoryName(Profiles)!);
-            await File.WriteAllTextAsync(Profiles, json);
-        }
+        if (json != null) await WriteProfilesAsync(json);
         // Windows resolves UserProfile through the shell, not HOME. Never read the developer's store.
         var result = OperatingSystem.IsWindows()
             ? await ListWithExplicitPathAsync("connections", "list")
@@ -123,8 +123,7 @@ public class CommandLineTests : IDisposable
     [Fact]
     public async Task DlqList_ListsEveryQueueAndSubscriptionIncludingEmptyOnes()
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(Profiles)!);
-        await File.WriteAllTextAsync(Profiles, """[{"Name":"prod","ConnectionString":"secret"}]""");
+        await WriteProfilesAsync("""[{"Name":"prod","ConnectionString":"secret"}]""");
         var result = await ListWithExplicitPathAsync("dlq", "list", "--connection", "PROD");
         Assert.Equal(0, result.ExitCode);
         Assert.Empty(result.Error);
@@ -142,8 +141,7 @@ public class CommandLineTests : IDisposable
     [InlineData("env:secret_UNSET_4DC71F")]
     public async Task DlqList_DiscoveryFailureDoesNotExposeProfileOrException(string input)
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(Profiles)!);
-        await File.WriteAllTextAsync(Profiles, $$"""[{"Name":"prod","ConnectionString":"{{input}}"}]""");
+        await WriteProfilesAsync($$"""[{"Name":"prod","ConnectionString":"{{input}}"}]""");
         var result = await ListWithExplicitPathAsync("dlq", "list", "--connection", "prod");
         Assert.Equal(1, result.ExitCode);
         Assert.Empty(result.Output);
@@ -154,8 +152,7 @@ public class CommandLineTests : IDisposable
     [Fact]
     public async Task DlqList_UnknownProfileFailsWithoutEchoingName()
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(Profiles)!);
-        await File.WriteAllTextAsync(Profiles, """[{"Name":"prod","ConnectionString":"offline"}]""");
+        await WriteProfilesAsync("""[{"Name":"prod","ConnectionString":"offline"}]""");
         var result = await ListWithExplicitPathAsync("dlq", "list", "--connection", "secret");
         Assert.Equal(1, result.ExitCode);
         Assert.Empty(result.Output);

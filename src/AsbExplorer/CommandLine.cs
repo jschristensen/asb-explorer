@@ -1,6 +1,5 @@
 using System.Globalization;
-using System.Text.Json;
-using System.Text.Json.Serialization;
+using System.Text.Json.Nodes;
 using AsbExplorer.Models;
 using AsbExplorer.Services;
 
@@ -35,10 +34,8 @@ public static class CommandLine
         }
 
         var peek = args is ["dlq", "peek", ..] ? PeekOptions.ParseOrNull(args) : null;
-        var connection = args is ["dlq", "list", "--connection", var name] ? name : peek?.Connection;
-        if (args is not ["connections", "list"] && (string.IsNullOrWhiteSpace(connection)
-            || connection.StartsWith("--", StringComparison.Ordinal)
-            || connection.Contains("Endpoint=", StringComparison.OrdinalIgnoreCase)))
+        var connection = args is ["dlq", "list", "--connection", var name] && IsValidValue(name) ? name : peek?.Connection;
+        if (connection is null && args is not ["connections", "list"])
         {
             await error.WriteLineAsync("Invalid command or arguments. See asb-explorer --help.");
             return 2;
@@ -71,17 +68,16 @@ public static class CommandLine
                     var messages = await new MessagePeekService(clients)
                         .PeekMessagesAsync(address, peek.Limit, peek.FromSequenceNumber);
                     foreach (var message in messages)
-                        await output.WriteLineAsync(PeekJson.Serialize(address, message, peek.IncludeBody));
+                        await output.WriteLineAsync(DlqJson.Serialize(address, message, peek.IncludeBody));
                     return 0;
                 }
 
                 var service = new ServiceBusConnectionService(profiles, clients);
                 await foreach (var (address, count) in service.GetDeadLetterCountsAsync(selected.Name))
                 {
-                    var row = address.TopicName is null
-                        ? new DlqRow(selected.Name, address.EntityPath, null, null, count)
-                        : new DlqRow(selected.Name, null, address.TopicName, address.EntityPath, count);
-                    await output.WriteLineAsync(JsonSerializer.Serialize(row, CommandJsonContext.Default.DlqRow));
+                    var row = DlqJson.CreateTarget(address);
+                    row["deadLetterMessageCount"] = count;
+                    await output.WriteLineAsync(row.ToJsonString());
                 }
             }
             catch (Exception)
@@ -95,12 +91,13 @@ public static class CommandLine
         }
 
         foreach (var profile in profiles.Connections)
-        {
-            var line = JsonSerializer.Serialize(new ConnectionRow(profile.Name), CommandJsonContext.Default.ConnectionRow);
-            await output.WriteLineAsync(line);
-        }
+            await output.WriteLineAsync(new JsonObject { ["name"] = profile.Name }.ToJsonString());
         return 0;
     }
+
+    internal static bool IsValidValue(string value) =>
+        !string.IsNullOrWhiteSpace(value) && !value.StartsWith("--", StringComparison.Ordinal)
+        && !value.Contains("Endpoint=", StringComparison.OrdinalIgnoreCase);
 }
 
 internal record PeekOptions(string Connection, string EntityName, string? TopicName, int Limit, long? FromSequenceNumber, bool IncludeBody)
@@ -118,8 +115,7 @@ internal record PeekOptions(string Connection, string EntityName, string? TopicN
             if (option == "--include-body") continue;
             if (++i == args.Length) return null;
             var value = args[i];
-            if (string.IsNullOrWhiteSpace(value) || value.StartsWith("--", StringComparison.Ordinal)
-                || value.Contains("Endpoint=", StringComparison.OrdinalIgnoreCase)) return null;
+            if (!CommandLine.IsValidValue(value)) return null;
             switch (option)
             {
                 case "--connection": connection = value; break;
@@ -148,16 +144,4 @@ internal record PeekOptions(string Connection, string EntityName, string? TopicN
             _ => null
         };
     }
-}
-
-internal record ConnectionRow(string Name);
-
-internal record DlqRow(string Connection, string? Queue, string? Topic, string? Subscription, long DeadLetterMessageCount);
-
-[JsonSerializable(typeof(ConnectionRow))]
-[JsonSerializable(typeof(DlqRow))]
-[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
-    DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
-internal partial class CommandJsonContext : JsonSerializerContext
-{
 }
