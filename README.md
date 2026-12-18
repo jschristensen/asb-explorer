@@ -16,6 +16,17 @@ Install a specific version:
 curl -fsSL https://raw.githubusercontent.com/jschristensen/asb-explorer/main/scripts/install.sh | bash -s v0.1.0
 ```
 
+### Build and install from a local checkout (macOS / Linux)
+
+With the .NET 10 SDK installed, run from the repository root:
+
+```bash
+./scripts/install-local.sh
+asb-explorer --help
+```
+
+This builds the current checkout for your machine, checks startup, then replaces `~/.local/bin/asb-explorer`. Set `INSTALL_DIR` to choose another directory. Make sure the directory is on your PATH.
+
 ### Windows
 
 ```powershell
